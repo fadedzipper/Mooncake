@@ -520,7 +520,7 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.client_dfs);
 }
 
 // Shared object-byte range overflow check (same semantics as
@@ -1606,6 +1606,10 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
     const auto distributed_config = DistributedStorageConfig::FromEnvironment();
     const bool enable_kvcs = distributed_config.UsesKvcs();
     if (enable_ssd_offload || enable_kvcs) {
+        if (client_->UsesDfsKv()) {
+            LOG(ERROR) << "Client DFS KV conflicts with SSD offload or KVCS";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
         auto file_storage_config = FileStorageConfig::FromEnvironment();
         if (enable_kvcs) {
             file_storage_config.storage_backend_type =

@@ -19,6 +19,7 @@
 #include "ha/leadership/leader_coordinator.h"
 #include "master_client.h"
 #include "storage_backend.h"
+#include "storage/distributed/dfs_kv_backend.h"
 #include "thread_pool.h"
 #include "transfer_engine.h"
 #include "transfer_task.h"
@@ -53,15 +54,21 @@ class QueryResult {
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
 
+    // A client-local size hint for file-backed buffer allocation. No Master
+    // lease or file offset is associated with it. Reopen by key on every read.
+    const bool client_dfs;
+
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        bool client_dfs_param = false)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)),
+          client_dfs(client_dfs_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -761,6 +768,7 @@ class Client {
     tl::expected<void, ErrorCode> NotifyOffloadSuccess(
         const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
+    bool UsesDfsKv() const { return dfs_kv_backend_ != nullptr; }
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
 
@@ -1114,6 +1122,21 @@ class Client {
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
+    std::vector<tl::expected<void, ErrorCode>> BatchWrite(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& batched_slices,
+        const ReplicateConfig& config, const WriteBufferStager& stager,
+        bool group_by_target, DfsKvBackend::WriteMode mode);
+    void TransferDfsKv(std::vector<PutOperation>& ops, bool group_by_target,
+                       DfsKvBackend::WriteMode mode);
+    tl::expected<void, ErrorCode> RepairDfsKv(const std::string& key);
+    tl::expected<QueryResult, ErrorCode> QueryDfsKv(const std::string& key);
+    bool RequiresKeyedRemove() const;
+    void ResolveExistence(std::span<const std::string> keys,
+                          std::span<tl::expected<bool, ErrorCode>> results);
+    std::vector<tl::expected<bool, ErrorCode>> ResolveBatchExistence(
+        const std::vector<std::string>& keys,
+        std::vector<tl::expected<bool, ErrorCode>> response);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
@@ -1188,6 +1211,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::unique_ptr<DfsKvBackend> dfs_kv_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
