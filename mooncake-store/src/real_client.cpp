@@ -520,7 +520,7 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id);
+        qr.resolved_tenant_id, qr.metadata_offload);
 }
 
 // Shared object-byte range overflow check (same semantics as
@@ -4981,6 +4981,14 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
+    if (query_result.metadata_offload) {
+        std::vector<Slice> slices{
+            {static_cast<char *>(buffer) + dst_offset, size}};
+        auto read = client_->Get(key, query_result, slices, src_offset);
+        if (!read) return tl::unexpected(read.error());
+        return static_cast<int64_t>(size);
+    }
+
     if (src_offset == 0 && size == total_size) {
         // LOCAL_DISK full-object read: destination buffer is passed
         // directly to SSD RPC (same pattern as single-buffer batch_get_into;
@@ -7238,6 +7246,12 @@ std::vector<int> RealClient::batch_get_session_start(
         }
 
         const auto &query_result = query_results[i].value();
+        // Session reads require a stable leased location across calls.
+        if (query_result.metadata_offload) {
+            results[i] = static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
+            get_sessions_.erase(keys[i]);
+            continue;
+        }
         if (query_result.IsLeaseExpired()) {
             results[i] = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
             get_sessions_.erase(keys[i]);
@@ -9169,6 +9183,8 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
         }
         return replica_list;
     }
+    // Do not export a local sizing hint as a Master replica descriptor.
+    if (query_result->metadata_offload) return {};
     const std::vector<Replica::Descriptor> &replica_list =
         query_result.value().replicas;
     if (replica_list.empty()) {
@@ -9189,6 +9205,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
     }
 
     for (size_t i = 0; i < query_results.size(); ++i) {
+        if (query_results[i] && query_results[i]->metadata_offload) continue;
         if (query_results[i]) {
             replica_map[keys[i]] = query_results[i].value().replicas;
         } else {

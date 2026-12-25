@@ -33,6 +33,8 @@ namespace mooncake {
 
 class PutOperation;
 class DistributedStorageBackend;
+class MetadataOffloadStorageBackend;
+enum class MetadataOffloadWriteMode;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -52,16 +54,20 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
+    // Local file size hint only. Never a leased, Master-issued DFS location.
+    const bool metadata_offload;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
+        bool metadata_offload_param = false)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)),
+          metadata_offload(metadata_offload_param) {}
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -1113,6 +1119,20 @@ class Client {
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
+    bool ValidMetadataOffloadConfig(const ReplicateConfig& config) const;
+    tl::expected<QueryResult, ErrorCode> QueryMetadataOffload(
+        const std::string& key, const std::string& tenant_id,
+        ErrorCode master_error) const;
+    tl::expected<void, ErrorCode> ReadMetadataOffload(
+        const std::string& key, const QueryResult& query,
+        std::span<const Slice> slices,
+        std::optional<uint64_t> offset = std::nullopt) const;
+    void ResolveMetadataOffloadHits(
+        std::span<const std::string> keys,
+        std::span<tl::expected<bool, ErrorCode>> results) const;
+    bool RequiresKeyedRemove() const;
+    void WriteMetadataOffload(std::vector<PutOperation>& ops,
+                              MetadataOffloadWriteMode mode);
     void SubmitDfsWrites(std::vector<PutOperation>& ops);
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
@@ -1188,6 +1208,7 @@ class Client {
     ThreadPool write_thread_pool_;
     std::shared_ptr<StorageBackend> storage_backend_;
     std::shared_ptr<DistributedStorageBackend> dfs_storage_backend_;
+    std::shared_ptr<MetadataOffloadStorageBackend> metadata_offload_backend_;
 
     // Probe used by healDanglingLocalDiskReplica to prove a completed
     // LOCAL_DISK replica's backing file is gone. Installed by the owner of
