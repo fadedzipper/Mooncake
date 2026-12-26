@@ -139,6 +139,12 @@ struct ReplicateConfig {
         per_key_preferred_hca_names;
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    // Forwarded with the request. Only the client writes this file copy.
+    struct_pack::compatible<size_t, 5> metadata_offload_replica_num;
+
+    size_t MetadataOffloadReplicaNum() const {
+        return metadata_offload_replica_num.value_or(0);
+    }
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
@@ -233,6 +239,8 @@ struct ReplicateConfig {
         os << "ReplicateConfig: { replica_num: " << config.replica_num
            << ", nof_replica_num: " << config.nof_replica_num
            << ", dfs_replica_num: " << config.dfs_replica_num
+           << ", metadata_offload_replica_num: "
+           << config.MetadataOffloadReplicaNum()
            << ", soft_pin_action: " << config.soft_pin_action
            << ", soft_pin_ttl_ms: ";
         if (config.soft_pin_ttl_ms.has_value()) {

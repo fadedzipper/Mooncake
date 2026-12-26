@@ -54,6 +54,7 @@
 #include "crc_checksum.h"
 #include "config/client_numa_config.h"
 #include "storage/distributed/distributed_storage_backend.h"
+#include "storage/metadata_offload/metadata_offload_storage_backend.h"
 
 namespace mooncake {
 
@@ -1282,6 +1283,15 @@ std::optional<std::shared_ptr<Client>> Client::Create(
         }
     }
 
+    auto metadata_offload =
+        MetadataOffloadStorageBackend::OpenFromEnvironment(tenant_id);
+    if (!metadata_offload || (*metadata_offload && client->storage_backend_)) {
+        LOG(ERROR) << "Invalid metadata offload root or conflicting Master "
+                      "disk storage";
+        return std::nullopt;
+    }
+    client->metadata_offload_backend_ = std::move(*metadata_offload);
+
     client->EnterHaRuntimeMode();
 
     // this only performs RPC calls
@@ -1387,13 +1397,33 @@ Client::QueryByRegex(const std::string& str) {
     return result;
 }
 
+tl::expected<QueryResult, ErrorCode> Client::QueryMetadataOffload(
+    const std::string& key, const std::string& tenant_id,
+    ErrorCode master_error) const {
+    if (master_error != ErrorCode::OBJECT_NOT_FOUND ||
+        !metadata_offload_backend_ || tenant_id != master_client_.tenant_id())
+        return tl::unexpected(master_error);
+
+    auto size = metadata_offload_backend_->Query(key);
+    if (!size) return tl::unexpected(size.error());
+    // Reuse the file-backed buffer sizing and scatter paths locally. No
+    // Master offset or lease exists, so this hint must never be cached.
+    DistributedFSDescriptor hint;
+    hint.object_size = *size;
+    Replica::Descriptor replica;
+    replica.descriptor_variant = std::move(hint);
+    replica.status = ReplicaStatus::COMPLETE;
+    return QueryResult({std::move(replica)}, {}, std::nullopt, tenant_id, true);
+}
+
 tl::expected<QueryResult, ErrorCode> Client::Query(
     const std::string& object_key) {
     std::chrono::steady_clock::time_point start_time =
         std::chrono::steady_clock::now();
     auto result = master_client_.GetReplicaList(object_key);
     if (!result) {
-        return tl::unexpected(result.error());
+        return QueryMetadataOffload(object_key, master_client_.tenant_id(),
+                                    result.error());
     }
     return tl::expected<QueryResult, ErrorCode>(
         tl::in_place, std::move(result.value().replicas),
@@ -1407,7 +1437,8 @@ tl::expected<QueryResult, ErrorCode> Client::QueryReadOnly(
         std::chrono::steady_clock::now();
     auto result = master_client_.GetReplicaListReadOnly(object_key);
     if (!result) {
-        return tl::unexpected(result.error());
+        return QueryMetadataOffload(object_key, master_client_.tenant_id(),
+                                    result.error());
     }
     // The admin read-only path grants no lease: pin the expiry to now so the
     // caller cannot mistake this metadata for a lease-protected one.
@@ -1449,7 +1480,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQuery(
                 response[i].value().object_checksum,
                 response[i].value().resolved_tenant_id);
         } else {
-            results.emplace_back(tl::unexpected(response[i].error()));
+            results.emplace_back(QueryMetadataOffload(object_keys[i], tenant_id,
+                                                      response[i].error()));
         }
     }
     return results;
@@ -1488,7 +1520,8 @@ std::vector<tl::expected<QueryResult, ErrorCode>> Client::BatchQueryReadOnly(
                 QueryResult(std::move(response[i].value().replicas), start_time,
                             response[i].value().object_checksum));
         } else {
-            results.emplace_back(tl::unexpected(response[i].error()));
+            results.emplace_back(QueryMetadataOffload(object_keys[i], tenant_id,
+                                                      response[i].error()));
         }
     }
     return results;
@@ -1582,9 +1615,23 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
     return result;
 }
 
+tl::expected<void, ErrorCode> Client::ReadMetadataOffload(
+    const std::string& key, const QueryResult& query,
+    std::span<const Slice> slices, std::optional<uint64_t> offset) const {
+    if (!metadata_offload_backend_ ||
+        query.resolved_tenant_id != master_client_.tenant_id() ||
+        query.replicas.size() != 1 || !query.replicas.front().is_dfs_replica())
+        return tl::unexpected(ErrorCode::INVALID_REPLICA);
+    return metadata_offload_backend_->Read(
+        key, slices, query.replicas.front().get_dfs_descriptor().object_size,
+        offset);
+}
+
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
+    if (query_result.metadata_offload)
+        return ReadMetadataOffload(object_key, query_result, slices);
     // Select a complete replica for this request's destination.
     Replica::Descriptor replica;
     ErrorCode err =
@@ -1666,6 +1713,9 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices,
                                           uint64_t src_offset) {
+    if (query_result.metadata_offload)
+        return ReadMetadataOffload(object_key, query_result, slices,
+                                   src_offset);
     Replica::Descriptor replica;
     ErrorCode err =
         MakeReadReplicaSelector()(query_result.replicas, slices, replica);
@@ -1787,6 +1837,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
             results[i] = tl::unexpected(ErrorCode::INVALID_PARAMS);
             continue;
         }
+
+        // Finish lease-bound transfers before doing synchronous file reads.
+        if (query_result.metadata_offload) continue;
 
         // Select a complete replica for this key's destination.
         Replica::Descriptor replica;
@@ -2018,7 +2071,12 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
     std::chrono::steady_clock::time_point now =
         std::chrono::steady_clock::now();
     for (size_t i = 0; i < object_keys.size(); ++i) {
-        if (results[i].has_value() && query_results[i].IsLeaseExpired(now)) {
+        if (!results[i]) continue;
+        if (query_results[i].metadata_offload) {
+            const auto& key = object_keys[i];
+            results[i] =
+                ReadMetadataOffload(key, query_results[i], slices.at(key));
+        } else if (query_results[i].IsLeaseExpired(now)) {
             LOG(WARNING) << "lease_expired_before_data_transfer_completed key="
                          << object_keys[i];
             results[i] = tl::unexpected(ErrorCode::LEASE_EXPIRED);
@@ -2070,6 +2128,10 @@ bool Client::RedirectToHotCache(const std::string& key,
 tl::expected<void, ErrorCode> Client::Put(const ObjectKey& key,
                                           std::vector<Slice>& slices,
                                           const ReplicateConfig& config) {
+    if (config.MetadataOffloadReplicaNum() != 0) {
+        std::vector<std::vector<Slice>> batch{slices};
+        return BatchPut({key}, batch, config).front();
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -2288,6 +2350,10 @@ Client::DiskReplicaHealResult Client::healDanglingLocalDiskReplica(
 tl::expected<void, ErrorCode> Client::Upsert(const ObjectKey& key,
                                              std::vector<Slice>& slices,
                                              const ReplicateConfig& config) {
+    if (metadata_offload_backend_ || config.MetadataOffloadReplicaNum() != 0) {
+        std::vector<std::vector<Slice>> batch{slices};
+        return BatchUpsert({key}, batch, config).front();
+    }
     std::optional<uint64_t> object_checksum;
     if (object_checksum_enabled_) {
         auto checksum_result = ComputeObjectChecksumForSlices(
@@ -3218,6 +3284,32 @@ std::vector<ErrorCode> Client::WriteDfsReplicas(
     return results;
 }
 
+bool Client::ValidMetadataOffloadConfig(const ReplicateConfig& config) const {
+    if (config.MetadataOffloadReplicaNum() == 0) return true;
+    return config.MetadataOffloadReplicaNum() == 1 && config.replica_num > 0 &&
+           config.dfs_replica_num == 0 && config.nof_replica_num == 0 &&
+           metadata_offload_backend_;
+}
+
+void Client::WriteMetadataOffload(std::vector<PutOperation>& ops,
+                                  MetadataOffloadWriteMode mode) {
+    for (auto& op : ops) {
+        if (op.IsResolved() || !NonDfsTransfersSucceeded(op.transfer_summary))
+            continue;
+        try {
+            auto result =
+                metadata_offload_backend_->Write(op.key, op.slices, mode);
+            if (!result)
+                op.SetTerminalError(result.error(),
+                                    PutOperationState::TRANSFER_FAILED,
+                                    "Metadata offload write failed");
+        } catch (const std::exception& e) {
+            op.SetTerminalError(ErrorCode::FILE_WRITE_FAIL,
+                                PutOperationState::TRANSFER_FAILED, e.what());
+        }
+    }
+}
+
 void Client::SubmitDfsWrites(std::vector<PutOperation>& ops) {
     std::vector<std::string> keys;
     std::vector<const std::vector<Slice>*> slice_lists;
@@ -3678,12 +3770,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
-    if (!config.ValidSessionIds(keys.size()) ||
-        !config.HasValidKeyHints(keys.size())) {
+    ReplicateConfig client_cfg = AttachHostId(config);
+    if (keys.size() != batched_slices.size() ||
+        !ValidMetadataOffloadConfig(client_cfg) ||
+        !client_cfg.ValidSessionIds(keys.size()) ||
+        !client_cfg.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -3702,6 +3796,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
+    if (client_cfg.MetadataOffloadReplicaNum() == 1) {
+        WriteMetadataOffload(ops, MetadataOffloadWriteMode::CreateOnly);
+    }
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
@@ -3728,12 +3825,14 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     std::vector<std::vector<Slice>>& batched_slices,
     const ReplicateConfig& config, const WriteBufferStager& stager,
     bool group_by_target) {
-    if (!config.ValidSessionIds(keys.size()) ||
-        !config.HasValidKeyHints(keys.size())) {
+    ReplicateConfig client_cfg = AttachHostId(config);
+    if (keys.size() != batched_slices.size() ||
+        !ValidMetadataOffloadConfig(client_cfg) ||
+        !client_cfg.ValidSessionIds(keys.size()) ||
+        !client_cfg.HasValidKeyHints(keys.size())) {
         return std::vector<tl::expected<void, ErrorCode>>(
             keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
     }
-    ReplicateConfig client_cfg = AttachHostId(config);
     if (protocol_ == "cxl") {
         client_cfg.preferred_segment = local_hostname_;
     }
@@ -3752,7 +3851,25 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchUpsert(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
+    if (client_cfg.MetadataOffloadReplicaNum() == 1) {
+        WriteMetadataOffload(ops, MetadataOffloadWriteMode::Replace);
+    }
     SubmitDfsWrites(ops);
+    // An Upsert that opts out of offload must not leave the previous value
+    // available for fallback after the new memory replica is evicted.
+    if (metadata_offload_backend_ &&
+        client_cfg.MetadataOffloadReplicaNum() == 0) {
+        for (auto& op : ops) {
+            if (op.IsResolved() ||
+                !AllAllocatedTransfersSucceeded(op.transfer_summary))
+                continue;
+            auto retired = metadata_offload_backend_->Remove(op.key);
+            if (!retired && retired.error() != ErrorCode::OBJECT_NOT_FOUND)
+                op.SetTerminalError(retired.error(),
+                                    PutOperationState::TRANSFER_FAILED,
+                                    "Failed to invalidate old offload file");
+        }
+    }
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
                   .count();
@@ -3770,6 +3887,9 @@ Client::StartBatchPutForSizes(const std::vector<std::string>& keys,
                               const ReplicateConfig& config) {
     std::vector<tl::expected<std::vector<Replica::Descriptor>, ErrorCode>>
         results(keys.size(), tl::unexpected(ErrorCode::INVALID_PARAMS));
+    // Session writes provide lengths only and cannot flush a complete value.
+    if (config.MetadataOffloadReplicaNum() != 0)
+        return {keys.size(), tl::unexpected(ErrorCode::NOT_SUPPORTED)};
     if (!config.ValidSessionIds(keys.size()) ||
         !config.HasValidKeyHints(keys.size())) {
         return results;
@@ -3812,8 +3932,13 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPutRevoke(
     return master_client_.BatchPutRevoke(keys, replica_type);
 }
 
+bool Client::RequiresKeyedRemove() const {
+    return metadata_offload_backend_ ||
+           (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs());
+}
+
 tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs()) {
+    if (RequiresKeyedRemove()) {
         auto results = BatchRemove({key}, force);
         if (results.size() != 1)
             return tl::unexpected(ErrorCode::INTERNAL_ERROR);
@@ -3838,10 +3963,8 @@ tl::expected<void, ErrorCode> Client::Remove(const ObjectKey& key, bool force) {
 
 tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
                                                     bool force) {
-    // KVCS has no provider-side key listing or conditional bulk delete yet.
-    // Removing only Master metadata would skip provider cleanup.
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    // Removing only Master metadata would leave external keys readable.
+    if (RequiresKeyedRemove()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
     }
@@ -3861,8 +3984,7 @@ tl::expected<long, ErrorCode> Client::RemoveByRegex(const ObjectKey& str,
 }
 
 tl::expected<long, ErrorCode> Client::RemoveAll(bool force) {
-    if (dfs_storage_backend_ && dfs_storage_backend_->UsesKvcs())
-        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    if (RequiresKeyedRemove()) return tl::unexpected(ErrorCode::NOT_SUPPORTED);
     if (hot_cache_) {
         hot_cache_->BumpCacheEpoch();
     }
@@ -3884,7 +4006,9 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     auto results = master_client_.BatchRemove(keys, force);
 
-    const size_t result_count = std::min(keys.size(), results.size());
+    if (results.size() != keys.size())
+        return {keys.size(), tl::unexpected(ErrorCode::RPC_FAIL)};
+    const size_t result_count = results.size();
     std::vector<std::string> removed_keys;
     std::vector<size_t> removed_indices;
     removed_keys.reserve(result_count);
@@ -3913,6 +4037,18 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchRemove(
 
     if (hot_cache_ && !removed_keys.empty())
         hot_cache_->RemoveHotKeys(removed_keys);
+
+    if (metadata_offload_backend_) {
+        for (size_t i = 0; i < keys.size(); ++i) {
+            auto& result = results[i];
+            // A file may be the only remaining copy after DRAM eviction.
+            if (!result && result.error() != ErrorCode::OBJECT_NOT_FOUND)
+                continue;
+            auto removed = metadata_offload_backend_->Remove(keys[i]);
+            if (removed || removed.error() != ErrorCode::OBJECT_NOT_FOUND)
+                result = removed;
+        }
+    }
 
     return results;
 }
@@ -4236,55 +4372,48 @@ tl::expected<void, ErrorCode> Client::unregisterLocalMemory(
     return {};
 }
 
+void Client::ResolveMetadataOffloadHits(
+    std::span<const std::string> keys,
+    std::span<tl::expected<bool, ErrorCode>> results) const {
+    if (!metadata_offload_backend_) return;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        auto& result = results[i];
+        if (!result || *result) continue;
+        auto size = metadata_offload_backend_->Query(keys[i]);
+        if (size)
+            result = true;
+        else if (size.error() != ErrorCode::OBJECT_NOT_FOUND)
+            result = tl::unexpected(size.error());
+    }
+}
+
 tl::expected<bool, ErrorCode> Client::IsExist(const std::string& key) {
     auto result = master_client_.ExistKey(key);
+    ResolveMetadataOffloadHits({&key, 1}, {&result, 1});
     return result;
 }
 
 tl::expected<bool, ErrorCode> Client::ProbeKey(const std::string& key) {
     auto result = master_client_.ProbeKey(key);
+    ResolveMetadataOffloadHits({&key, 1}, {&result, 1});
     return result;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchIsExist(
     const std::vector<std::string>& keys) {
     auto response = master_client_.BatchExistKey(keys);
-
-    // Check if we got the expected number of responses
-    if (response.size() != keys.size()) {
-        LOG(ERROR) << "BatchExistKey response size mismatch. Expected: "
-                   << keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
-        std::vector<tl::expected<bool, ErrorCode>> results;
-        results.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
-        }
-        return results;
-    }
-
-    // Return the response directly as it's already in the correct
-    // format
+    if (response.size() != keys.size())
+        return {keys.size(), tl::unexpected(ErrorCode::RPC_FAIL)};
+    ResolveMetadataOffloadHits(keys, response);
     return response;
 }
 
 std::vector<tl::expected<bool, ErrorCode>> Client::BatchProbeKey(
     const std::vector<std::string>& keys, const GrantLeasePolicy& policy) {
     auto response = master_client_.BatchProbeKey(keys, policy);
-
-    // Check if we got the expected number of responses
-    if (response.size() != keys.size()) {
-        LOG(ERROR) << "BatchProbeKey response size mismatch. Expected: "
-                   << keys.size() << ", Got: " << response.size();
-        // Return vector of RPC_FAIL errors
-        std::vector<tl::expected<bool, ErrorCode>> results;
-        results.reserve(keys.size());
-        for (size_t i = 0; i < keys.size(); ++i) {
-            results.emplace_back(tl::unexpected(ErrorCode::RPC_FAIL));
-        }
-        return results;
-    }
-
+    if (response.size() != keys.size())
+        return {keys.size(), tl::unexpected(ErrorCode::RPC_FAIL)};
+    ResolveMetadataOffloadHits(keys, response);
     return response;
 }
 
