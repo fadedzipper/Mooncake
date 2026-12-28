@@ -1,6 +1,8 @@
 #pragma once
 
+#include <condition_variable>
 #include <functional>
+#include <span>
 #include <optional>
 #include <unordered_set>
 
@@ -18,7 +20,10 @@ class FileStorage {
     FileStorage(const FileStorageConfig& config, std::shared_ptr<Client> client,
                 const std::string& local_rpc_addr,
                 SsdMetric* ssd_metric = nullptr);
+    explicit FileStorage(std::shared_ptr<Client> client);
     ~FileStorage();
+
+    tl::expected<void, ErrorCode> InitMetadataOffloadStorage();
 
     tl::expected<void, ErrorCode> Init();
 
@@ -283,7 +288,8 @@ class FileStorage {
 
     tl::expected<void, ErrorCode> BatchQuerySegmentSlices(
         const std::vector<std::string>& keys, const std::string& tenant_id,
-        std::unordered_map<std::string, std::vector<Slice>>& batched_slices);
+        std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
+        std::span<const OffloadTaskItem> sources = {});
 
     tl::expected<void, ErrorCode> RegisterLocalMemory();
 
@@ -296,6 +302,8 @@ class FileStorage {
         bool prefer_pinned);
 
     void ClientBufferGCThreadFunc();
+    void StartHeartbeat();
+    tl::expected<void, ErrorCode> MetadataOffloadHeartbeat();
 
     /**
      * @brief Re-registers all offloaded objects with the master.
@@ -385,9 +393,11 @@ class FileStorage {
 
     mutable Mutex offloading_mutex_;
     bool GUARDED_BY(offloading_mutex_) enable_offloading_;
-    std::atomic<bool> heartbeat_running_;
+    std::mutex heartbeat_mutex_;
+    std::condition_variable heartbeat_cv_;
+    std::atomic<bool> heartbeat_running_{false};
     std::thread heartbeat_thread_;
-    std::atomic<bool> client_buffer_gc_running_;
+    std::atomic<bool> client_buffer_gc_running_{false};
     std::thread client_buffer_gc_thread_;
     std::future<void> rescan_future_;
     std::atomic<bool> metadata_resync_pending_{false};

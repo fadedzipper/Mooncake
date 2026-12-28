@@ -54,20 +54,21 @@ class QueryResult {
     /** @brief Tenant scope the master resolved the query to, when the master
      * reports it; readers forward it to disk-replica verify requests */
     const std::optional<std::string> resolved_tenant_id;
-    // Local file size hint only. Never a leased, Master-issued DFS location.
-    const bool metadata_offload;
 
     QueryResult(
         std::vector<Replica::Descriptor>&& replicas_param,
         std::chrono::steady_clock::time_point lease_timeout_param,
         std::optional<uint64_t> object_checksum_param = std::nullopt,
-        std::optional<std::string> resolved_tenant_id_param = std::nullopt,
-        bool metadata_offload_param = false)
+        std::optional<std::string> resolved_tenant_id_param = std::nullopt)
         : replicas(std::move(replicas_param)),
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
-          resolved_tenant_id(std::move(resolved_tenant_id_param)),
-          metadata_offload(metadata_offload_param) {}
+          resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+
+    const MetadataOffloadDescriptor* MetadataOffload() const noexcept {
+        return replicas.size() == 1 ? replicas.front().metadata_offload()
+                                    : nullptr;
+    }
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -120,6 +121,10 @@ class Client {
 
     const UUID& getClientId() const { return client_id_; }
     const std::string& tenant_id() const { return master_client_.tenant_id(); }
+    const std::shared_ptr<MetadataOffloadStorageBackend>&
+    GetMetadataOffloadStorageBackend() const {
+        return metadata_offload_backend_;
+    }
 
     /**
      * @brief Creates and initializes a new Client instance
@@ -666,7 +671,8 @@ class Client {
      */
     tl::expected<void, ErrorCode> OffloadObjectHeartbeat(
         bool enable_offloading,
-        std::vector<OffloadTaskItem>& offloading_objects);
+        std::vector<OffloadTaskItem>& offloading_objects,
+        OffloadTarget target = OffloadTarget::LOCAL_DISK);
 
     tl::expected<bool, ErrorCode> PollRemoveAll();
 

@@ -28,8 +28,13 @@ class MetadataOffloadStorageBackend {
     tl::expected<size_t, ErrorCode> Query(const std::string& key) const;
     tl::expected<void, ErrorCode> Read(
         const std::string& key, std::span<const Slice> slices,
-        size_t expected_size,
-        std::optional<uint64_t> offset = std::nullopt) const;
+        size_t expected_size, std::optional<uint64_t> offset = std::nullopt,
+        uint64_t* verified_checksum = nullptr) const;
+
+    // Revalidate a previously verified snapshot against the published file.
+    tl::expected<void, ErrorCode> VerifyPublished(const std::string& key,
+                                                  size_t size,
+                                                  uint64_t checksum) const;
 
     // Remove the public name synchronously, then reclaim its private name.
     tl::expected<void, ErrorCode> Remove(const std::string& key);

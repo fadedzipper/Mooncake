@@ -18,6 +18,8 @@ namespace route {
 struct ObjectState {
     // A primary write or a background task is in flight for this key.
     bool is_processing{false};
+    // PutStart -> PutEnd only. Upsert publishes its replacement synchronously.
+    bool pending_metadata_offload{false};
     HeapOptional<ReplicationTask> replication_task;
     HeapOptional<OffloadingTask> offloading_task;
     HeapOptional<PromotionTask> promotion_task;

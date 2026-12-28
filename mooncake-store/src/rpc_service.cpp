@@ -1750,6 +1750,13 @@ WrappedMasterService::OffloadObjectHeartbeat(const UUID& client_id,
     return result;
 }
 
+tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+WrappedMasterService::MetadataOffloadHeartbeat(const UUID& client_id,
+                                               bool enabled) {
+    return master_service_.OffloadObjectHeartbeat(
+        client_id, enabled, OffloadTarget::METADATA_OFFLOAD);
+}
+
 tl::expected<bool, ErrorCode> WrappedMasterService::PollRemoveAll(
     const UUID& client_id) {
     ScopedVLogTimer timer(1, "PollRemoveAll");
@@ -2108,6 +2115,7 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::MountLocalDiskSegment,
         &WrappedMasterService::UnmountLocalDiskSegment,
         &WrappedMasterService::OffloadObjectHeartbeat,
+        &WrappedMasterService::MetadataOffloadHeartbeat,
         &WrappedMasterService::ReportSsdCapacity,
         &WrappedMasterService::NotifyOffloadSuccess,
         &WrappedMasterService::PromotionObjectHeartbeat,

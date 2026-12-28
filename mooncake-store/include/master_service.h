@@ -755,7 +755,9 @@ class MasterService {
      * @param enable_offloading Indicates whether offloading is enabled for this
      * segment.
      */
-    auto OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading)
+    auto OffloadObjectHeartbeat(
+        const UUID& client_id, bool enable_offloading,
+        OffloadTarget target = OffloadTarget::LOCAL_DISK)
         -> tl::expected<std::vector<OffloadTaskItem>, ErrorCode>;
 
     /**
@@ -1557,12 +1559,19 @@ class MasterService {
     bool ProbeNoFSegment(const std::string& te_endpoint,
                          std::string* error_reason);
 
-    // Pushes an offload mirror for `replica` onto its host client's LocalSSD
+    LocalSsdManager& OffloadQueues(OffloadTarget target) {
+        return target == OffloadTarget::METADATA_OFFLOAD
+                   ? metadata_offload_queues_
+                   : local_ssd_manager_;
+    }
+
+    // Pushes an offload mirror for the replica onto its owner's
     // mailbox. When `mirror_clients` is non-null, the destination client is
     // appended to it on success.
     tl::expected<void, ErrorCode> PushOffloadingQueue(
         const ObjectIdentity& object_id, Replica& replica,
-        std::vector<UUID>* mirror_clients = nullptr);
+        std::vector<UUID>* mirror_clients = nullptr,
+        OffloadTarget target = OffloadTarget::LOCAL_DISK);
 
     // Cancels the offload task on `object_id`, releasing the source refcnt
     // and dropping the task marker along with its mirrors. Returns false
@@ -1776,6 +1785,20 @@ class MasterService {
         // is true)
         route::ObjectState& GetState() { return guard_->state(); }
 
+        // A queued shared-file Put may be cancelled under the key lock.
+        // Once claimed, even a forced Remove must wait for the writer.
+        tl::expected<void, ErrorCode> PrepareKeyedRemove(
+            bool force, std::chrono::system_clock::time_point now) {
+            auto checked = CheckRemovable(Get(), GetState(), force, now);
+            const auto& task = GetState().offloading_task;
+            if (checked && task &&
+                task->target == OffloadTarget::METADATA_OFFLOAD &&
+                !service_->CancelQueuedOffloadTask(Get(), GetState(),
+                                                   object_id_))
+                return tl::unexpected(ErrorCode::OBJECT_HAS_REPLICATION_TASK);
+            return checked;
+        }
+
         ReplicationTask& GetReplicationTask() {
             return *guard_->state().replication_task;
         }
@@ -1805,6 +1828,7 @@ class MasterService {
         void EraseFromProcessing() {
             if (IsPublished()) {
                 guard_->state().is_processing = false;
+                guard_->state().pending_metadata_offload = false;
             }
         }
 
@@ -2090,6 +2114,8 @@ class MasterService {
     // Segment management
     SegmentManager segment_manager_;
     LocalSsdManager local_ssd_manager_;
+    // Same mailbox protocol, independent of SSD mounts, capacity and eviction.
+    LocalSsdManager metadata_offload_queues_;
     NoFSegmentManager nof_segment_manager_;
     BufferAllocatorType memory_allocator_type_;
     const AllocationStrategyType allocation_strategy_type_;

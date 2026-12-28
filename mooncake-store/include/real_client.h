@@ -38,9 +38,11 @@
 namespace mooncake {
 
 class RealClient;
+class MetadataOffloadCache;
 
 namespace test {
 class PrefetchTeardownTest;
+class MetadataOffloadSessionTest;
 }  // namespace test
 class NvlinkHostNumaAllocation;
 struct EgmStorePoolConfig;
@@ -1237,9 +1239,9 @@ class RealClient : public PyClient {
     std::optional<WritableBufferRegion> local_buffer_region_;
 
     // KV transfer sessions (process-local; not shared with DummyClient).
-    // get_sessions_ stores a FilterQueryResult'd QueryResult (single complete
-    // supported replica + lease); ranges only compare lease locally (no
-    // Master). MEMORY uses BatchTransferReadRanges; DFS reads through
+    // get_sessions_ holds either a leased replica or a pinned local snapshot.
+    // Ranges check the deadline locally. MEMORY uses BatchTransferReadRanges,
+    // metadata offload scatters from the snapshot, DFS reads through
     // request-scoped staging; LOCAL_DISK restores on the owner then
     // BatchTransferReadOffloadRanges; DISK BatchGets into a temp buffer then
     // scatters by src_offset.
@@ -1255,6 +1257,13 @@ class RealClient : public PyClient {
     mutable std::mutex session_mutex_;
     std::condition_variable session_cv_;
     std::unordered_map<std::string, QueryResult> get_sessions_;
+    struct PendingGetStart;
+    std::unordered_map<std::string, std::shared_ptr<PendingGetStart>>
+        pending_get_starts_;
+    std::shared_ptr<MetadataOffloadCache> metadata_offload_cache_;
+    std::jthread metadata_session_gc_;
+    void expire_metadata_sessions_locked(
+        std::chrono::steady_clock::time_point now);
     std::unordered_map<std::string, PutSessionEntry> put_sessions_;
 
     void wait_session_put_idle(std::unique_lock<std::mutex> &lock,
@@ -1370,6 +1379,7 @@ class RealClient : public PyClient {
         std::vector<SessionRangeReadRequest> dfs_requests;
         std::vector<SessionRangeReadRequest> local_disk_requests;
         std::vector<SessionRangeReadRequest> disk_requests;
+        std::vector<SessionRangeReadRequest> metadata_offload_requests;
     };
 
     struct DfsSessionStagingArena {
@@ -1455,6 +1465,7 @@ class RealClient : public PyClient {
 
     friend class DirectGpuReadTest;
     friend class test::PrefetchTeardownTest;
+    friend class test::MetadataOffloadSessionTest;
     friend class RangedDiskLeaseTest;
 
     bool can_use_direct_memory_read(const Replica::Descriptor &replica,
@@ -1467,6 +1478,9 @@ class RealClient : public PyClient {
     std::unordered_map<std::string, AllocatedSegmentRecord>
         allocated_segment_records_;
     std::mutex allocated_segment_records_mutex_;
+
+    // An owner may also have a separate Local SSD worker.
+    std::unique_ptr<FileStorage> metadata_offload_storage_;
 
     // Owners awaiting teardown, including mounts without a Client record.
     std::vector<std::unique_ptr<NvlinkHostNumaAllocation>> egm_segment_ptrs_;

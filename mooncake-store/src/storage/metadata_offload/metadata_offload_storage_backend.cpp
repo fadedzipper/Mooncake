@@ -137,6 +137,15 @@ FileStatus VerifyTrailer(FILE* file, uint64_t checksum) {
     return {};
 }
 
+FileStatus VerifyValue(const std::string& path, const std::string& key,
+                       size_t size, uint64_t checksum) {
+    auto existing = OpenValue(path, key, size);
+    if (!existing) return tl::unexpected(existing.error());
+    if (::fseeko(existing->get(), size, SEEK_CUR) != 0)
+        return tl::unexpected(ErrorCode::FILE_READ_FAIL);
+    return VerifyTrailer(existing->get(), checksum);
+}
+
 FileStatus WriteFile(const std::string& root, const std::string& key,
                      std::span<const Slice> slices,
                      MetadataOffloadWriteMode mode) {
@@ -202,11 +211,7 @@ FileStatus WriteFile(const std::string& root, const std::string& key,
     if (errno != EEXIST) return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
     // A file can outlive its DRAM replica. Accept a replay only if the
     // published file describes the same key and value.
-    auto existing = OpenValue(*path, key, *size);
-    if (!existing) return tl::unexpected(existing.error());
-    if (::fseeko(existing->get(), *size, SEEK_CUR) != 0)
-        return tl::unexpected(ErrorCode::FILE_READ_FAIL);
-    return VerifyTrailer(existing->get(), crc.Finalize());
+    return VerifyValue(*path, key, *size, crc.Finalize());
 }
 }  // namespace
 
@@ -240,9 +245,16 @@ tl::expected<size_t, ErrorCode> MetadataOffloadStorageBackend::Query(
     return PayloadSize(*info, key);
 }
 
+FileStatus MetadataOffloadStorageBackend::VerifyPublished(
+    const std::string& key, size_t size, uint64_t checksum) const {
+    auto path = PathForKey(root_dir_, key);
+    if (!path) return tl::unexpected(path.error());
+    return VerifyValue(*path, key, size, checksum);
+}
+
 FileStatus MetadataOffloadStorageBackend::Read(
     const std::string& key, std::span<const Slice> slices, size_t expected_size,
-    std::optional<uint64_t> offset) const {
+    std::optional<uint64_t> offset, uint64_t* verified_checksum) const {
     auto capacity = BufferSize(slices);
     if (!capacity) return tl::unexpected(capacity.error());
     const auto start = offset.value_or(0);
@@ -280,7 +292,11 @@ FileStatus MetadataOffloadStorageBackend::Read(
             return tl::unexpected(ErrorCode::TRANSFER_FAIL);
         remaining -= count;
     }
-    return whole ? VerifyTrailer(file->get(), crc.Finalize()) : FileStatus{};
+    if (!whole) return {};
+    const auto checksum = crc.Finalize();
+    auto status = VerifyTrailer(file->get(), checksum);
+    if (status && verified_checksum) *verified_checksum = checksum;
+    return status;
 }
 
 FileStatus MetadataOffloadStorageBackend::Remove(const std::string& key) {

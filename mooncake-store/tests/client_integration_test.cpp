@@ -169,7 +169,8 @@ YLT_REFL(LegacyMemoryDescriptor, buffer_descriptor);
 struct LegacyReplicaDescriptor {
     ReplicaID id{0};
     std::variant<LegacyMemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                 LocalDiskDescriptor, DistributedFSDescriptor>
+                 LocalDiskDescriptor, DistributedFSDescriptor,
+                 MetadataOffloadDescriptor>
         descriptor_variant;
     ReplicaStatus status;
 };

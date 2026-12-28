@@ -370,6 +370,16 @@ struct DfsReplicaData {
     DistributedFSDescriptor descriptor;
 };
 
+struct MetadataOffloadPin;
+
+// Client-only file hint. A successful Get Session additionally holds a
+// process-local snapshot, never a location to publish to other clients.
+struct MetadataOffloadDescriptor {
+    uint64_t object_size = 0;
+    std::shared_ptr<MetadataOffloadPin> pin;
+    YLT_REFL(MetadataOffloadDescriptor, object_size);
+};
+
 struct MemoryDescriptor {
     AllocatedBuffer::Descriptor buffer_descriptor;
     struct_pack::compatible<SegmentLocality, 1> locality;
@@ -770,12 +780,17 @@ class Replica {
     struct Descriptor {
         ReplicaID id{0};
         std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                     LocalDiskDescriptor, DistributedFSDescriptor>
+                     LocalDiskDescriptor, DistributedFSDescriptor,
+                     MetadataOffloadDescriptor>
             descriptor_variant;
         ReplicaStatus status;
         YLT_REFL(Descriptor, id, descriptor_variant, status);
 
         // Helper functions
+        const MetadataOffloadDescriptor* metadata_offload() const noexcept {
+            return std::get_if<MetadataOffloadDescriptor>(&descriptor_variant);
+        }
+
         bool is_memory_replica() noexcept {
             return std::holds_alternative<MemoryDescriptor>(descriptor_variant);
         }

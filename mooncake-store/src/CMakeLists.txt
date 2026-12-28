@@ -113,6 +113,7 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     storage_backend.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     storage/metadata_offload/metadata_offload_storage_backend.cpp
+    storage/metadata_offload/metadata_offload_cache.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
     nvme_kv/config/connector_config.cpp

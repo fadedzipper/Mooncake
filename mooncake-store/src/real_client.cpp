@@ -52,6 +52,7 @@
 #include "common/result.h"
 #include "rpc_types.h"
 #include "file_storage.h"
+#include "storage/metadata_offload/metadata_offload_cache.h"
 #include "device/accelerator_registry.h"
 #include "default_config.h"
 #include "uds_transport.h"
@@ -520,13 +521,18 @@ inline QueryResult FilterQueryResult(const QueryResult &qr,
                                    StoreHcaAffinityEnabled()),
         qr.lease_timeout,
         include_object_checksum ? qr.object_checksum : std::nullopt,
-        qr.resolved_tenant_id, qr.metadata_offload);
+        qr.resolved_tenant_id);
 }
 
 // Shared object-byte range overflow check (same semantics as
 // execute_ranged_read / session ranged get-put).
 inline bool is_object_range_overflow(size_t offset, size_t size, size_t limit) {
     return size > limit || offset > limit - size;
+}
+
+inline bool IsFileBacked(const Replica::Descriptor &replica) {
+    return replica.is_disk_replica() || replica.is_dfs_replica() ||
+           replica.metadata_offload();
 }
 
 inline const Replica::Descriptor *SelectCompleteMemoryReplica(
@@ -1603,6 +1609,46 @@ tl::expected<void, ErrorCode> RealClient::setup_internal(
         this->local_rpc_addr = buildHostNameWithPort(
             getHostNameWithoutPort(this->local_hostname), offload_rpc_port_);
     }
+    using OffloadEnv = MetadataOffloadEnvironmentVariables;
+    const auto capacity = Environ::ReadOr(
+        OffloadEnv::MOONCAKE_METADATA_OFFLOAD_CACHE_SIZE, uint64_t{0});
+    if (capacity && client_->GetMetadataOffloadStorageBackend()) {
+        const auto ttl = std::chrono::milliseconds(Environ::ReadOr(
+            OffloadEnv::MOONCAKE_METADATA_OFFLOAD_SESSION_TTL_MS, 60000u));
+        const auto threads = Environ::ReadOr(
+            OffloadEnv::MOONCAKE_METADATA_OFFLOAD_READ_THREADS, 4u);
+        if (!ttl.count() || !threads || threads > 128) {
+            LOG(ERROR)
+                << "Invalid metadata offload session TTL or read thread count";
+            return tl::unexpected(ErrorCode::INVALID_PARAMS);
+        }
+        try {
+            metadata_offload_cache_ = std::make_shared<MetadataOffloadCache>(
+                client_->GetMetadataOffloadStorageBackend(), capacity, threads,
+                ttl);
+            metadata_session_gc_ =
+                std::jthread([this, ttl](std::stop_token stop) {
+                    std::unique_lock lock(session_mutex_);
+                    const auto period =
+                        std::min(ttl, std::chrono::milliseconds(1000));
+                    while (!session_cv_.wait_for(
+                        lock, period, [&] { return stop.stop_requested(); })) {
+                        expire_metadata_sessions_locked(
+                            std::chrono::steady_clock::now());
+                    }
+                });
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Metadata offload cache setup failed: " << e.what();
+            return tl::unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+        }
+    }
+    if (client_->GetMetadataOffloadStorageBackend() &&
+        !client_->GetLocalEndpoints().empty()) {
+        auto worker = std::make_unique<FileStorage>(client_);
+        auto result = worker->InitMetadataOffloadStorage();
+        if (!result) return result;
+        metadata_offload_storage_ = std::move(worker);
+    }
     const auto distributed_config = DistributedStorageConfig::FromEnvironment();
     const bool enable_kvcs = distributed_config.UsesKvcs();
     if (enable_ssd_offload || enable_kvcs) {
@@ -1937,6 +1983,18 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
         return {};
     }
 
+    if (metadata_session_gc_.joinable()) {
+        metadata_session_gc_.request_stop();
+        session_cv_.notify_all();
+        metadata_session_gc_.join();
+    }
+    {
+        std::lock_guard lock(session_mutex_);
+        pending_get_starts_.clear();
+        get_sessions_.clear();
+    }
+    metadata_offload_cache_.reset();
+
     // Drain the prefetch pool before any resource release below. Pool jobs
     // capture shared_ptrs locked at submission, so a job blocked on its
     // metadata RPC keeps Client alive past client_.reset(); segment memory
@@ -1951,6 +2009,8 @@ tl::expected<void, ErrorCode> RealClient::tearDownAll_internal() {
     stop_http_server();
 
     ErrorCode cleanup_error = ErrorCode::OK;
+    // Join the shared-file writer before any source segments are unmapped.
+    metadata_offload_storage_.reset();
     if (client_) {
         if (!egm_segment_ptrs_.empty()) {
             // Callers must quiesce in-flight requests before close. FileStorage
@@ -4118,7 +4178,7 @@ std::shared_ptr<BufferHandle> RealClient::get_buffer_internal(
     // selected medium while allowing memory affinity to follow the destination.
     auto runtime_accelerator =
         device::GetAcceleratorRegistry().RuntimeAccelerators();
-    if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
+    if (IsFileBacked(replica) &&
         runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
         LOG(WARNING) << (replica.is_dfs_replica() ? "DFS" : "DISK")
                      << " replica for key '" << key
@@ -4480,7 +4540,7 @@ RealClient::batch_get_buffer_internal(
         // the read will fail.
         auto runtime_accelerator =
             device::GetAcceleratorRegistry().RuntimeAccelerators();
-        if ((replica.is_disk_replica() || replica.is_dfs_replica()) &&
+        if (IsFileBacked(replica) &&
             runtime_accelerator.FindDeviceForPointer(buffer_handle->ptr())) {
             LOG(WARNING)
                 << (replica.is_dfs_replica() ? "DFS" : "DISK")
@@ -4981,7 +5041,7 @@ tl::expected<int64_t, ErrorCode> RealClient::execute_ranged_read(
         return tl::unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    if (query_result.metadata_offload) {
+    if (query_result.MetadataOffload()) {
         std::vector<Slice> slices{
             {static_cast<char *>(buffer) + dst_offset, size}};
         auto read = client_->Get(key, query_result, slices, src_offset);
@@ -6853,7 +6913,7 @@ RealClient::batch_get_into_internal(
             results[i] = static_cast<int64_t>(total_size);
             continue;
         }
-        if (replica.is_disk_replica() || replica.is_dfs_replica()) {
+        if (IsFileBacked(replica)) {
             // File-backed replicas cannot safely read directly into arbitrary
             // user buffers. Use a contiguous temp buffer, then scatter.
             disk_operations.emplace_back(
@@ -7216,62 +7276,186 @@ std::vector<int> RealClient::batch_put_from_multi_buffers(
     return ToPyResults(internal_results);
 }
 
+// A Start owns its slot until End cancels it or publication completes.
+// Repeated keys (including concurrent SGLang renewals) share one result.
+struct RealClient::PendingGetStart {
+    std::promise<int> completion;
+    std::shared_future<int> result = completion.get_future().share();
+};
+
+void RealClient::expire_metadata_sessions_locked(
+    std::chrono::steady_clock::time_point now) {
+    std::erase_if(get_sessions_, [now](const auto &entry) {
+        auto *file = entry.second.MetadataOffload();
+        return file && now >= file->pin->idle_deadline;
+    });
+}
+
+namespace {
+
+using SessionQuery = tl::expected<QueryResult, ErrorCode>;
+
+// No Session lock across Master RPCs, file I/O, or worker waits. The only
+// metadata-offload result allowed into the Session table has a live pin.
+std::vector<SessionQuery> PrepareGetSessions(
+    Client &client, const std::vector<std::string> &keys,
+    MetadataOffloadCache *cache) {
+    using Clock = std::chrono::steady_clock;
+    const auto start = Clock::now();
+    auto queries = client.BatchQuery(keys);
+    if (!cache || queries.size() != keys.size()) return queries;
+
+    std::vector<std::future<MetadataOffloadCache::Result>> reads;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (!queries[i]) continue;
+        if (auto *file = queries[i]->MetadataOffload()) {
+            if (reads.empty()) reads.resize(keys.size());
+            reads[i] = cache->Load(keys[i], file->object_size);
+        }
+    }
+    if (reads.empty()) return queries;
+    for (auto &read : reads)
+        if (read.valid()) read.wait();
+
+    // A slow file read can consume a sibling DRAM key's lease. Refresh
+    // leased locations with less than half their original TTL left.
+    const auto now = Clock::now();
+    std::vector<std::string> renew;
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (queries[i] && !reads[i].valid() &&
+            queries[i]->lease_timeout - now <= now - start)
+            renew.push_back(keys[i]);
+    }
+    std::vector<SessionQuery> renewed;
+    if (!renew.empty()) renewed = client.BatchQuery(renew);
+
+    size_t renewal = 0;
+    std::vector<SessionQuery> prepared;
+    prepared.reserve(keys.size());
+    for (size_t i = 0; i < keys.size(); ++i) {
+        if (renewal < renew.size() && renew[renewal] == keys[i]) {
+            // A renewal can observe a key whose last DRAM replica was evicted.
+            const auto &query = renewed.at(renewal++);
+            if (!query || !query->MetadataOffload()) {
+                prepared.push_back(query);
+                continue;
+            }
+            reads[i] =
+                cache->Load(keys[i], query->MetadataOffload()->object_size);
+        }
+        if (!reads[i].valid()) {
+            prepared.push_back(queries[i]);
+            continue;
+        }
+        auto loaded = reads[i].get();
+        if (!loaded) {
+            prepared.emplace_back(tl::unexpected(loaded.error()));
+            continue;
+        }
+        auto pin = std::make_shared<MetadataOffloadPin>();
+        pin->buffer = std::move(*loaded);
+        Replica::Descriptor replica{
+            0, MetadataOffloadDescriptor{pin->buffer->size(), pin},
+            ReplicaStatus::COMPLETE};
+        prepared.emplace_back(
+            tl::in_place, std::vector<Replica::Descriptor>{std::move(replica)},
+            Clock::time_point{}, std::nullopt, client.tenant_id());
+    }
+    return prepared;
+}
+
+}  // namespace
+
 std::vector<int> RealClient::batch_get_session_start(
     const std::vector<std::string> &keys) {
-    std::vector<int> results(
-        keys.size(), static_cast<int>(toInt(ErrorCode::INVALID_PARAMS)));
-    if (!client_) {
-        LOG(ERROR) << "Client is not initialized";
-        return results;
-    }
-    if (keys.empty()) {
-        return {};
-    }
-
-    const auto query_results = client_->BatchQuery(keys);
-    if (query_results.size() != keys.size()) {
-        LOG(ERROR) << "Session query result size mismatch: expected="
-                   << keys.size() << ", got=" << query_results.size();
-        return std::vector<int>(keys.size(),
-                                static_cast<int>(toInt(ErrorCode::RPC_FAIL)));
-    }
-    auto local_endpoints = client_->GetLocalEndpoints();
-
-    std::lock_guard<std::mutex> lock(session_mutex_);
-    for (size_t i = 0; i < keys.size(); ++i) {
-        if (!query_results[i]) {
-            results[i] = static_cast<int>(toInt(query_results[i].error()));
-            get_sessions_.erase(keys[i]);
-            continue;
+    std::vector<int> results(keys.size(), 0);
+    if (keys.empty()) return results;
+    std::shared_ptr<Client> client;
+    std::shared_ptr<MetadataOffloadCache> cache;
+    std::vector<std::string> missing;
+    std::vector<size_t> owners;
+    std::vector<std::shared_ptr<PendingGetStart>> starts;
+    {
+        std::lock_guard lock(session_mutex_);
+        if (closed_ || !client_)
+            return std::vector<int>(keys.size(),
+                                    toInt(ErrorCode::INVALID_PARAMS));
+        client = client_;
+        cache = metadata_offload_cache_;
+        if (cache) {
+            starts.resize(keys.size());
+            const auto now = std::chrono::steady_clock::now();
+            expire_metadata_sessions_locked(now);
+            for (size_t i = 0; i < keys.size(); ++i) {
+                auto current = get_sessions_.find(keys[i]);
+                if (current != get_sessions_.end()) {
+                    if (auto *file = current->second.MetadataOffload()) {
+                        file->pin->idle_deadline = now + cache->ttl;
+                        continue;
+                    }
+                }
+                auto [it, added] = pending_get_starts_.try_emplace(keys[i]);
+                if (added) {
+                    it->second = std::make_shared<PendingGetStart>();
+                    missing.push_back(keys[i]);
+                    owners.push_back(i);
+                }
+                starts[i] = it->second;
+            }
         }
-
-        const auto &query_result = query_results[i].value();
-        // Session reads require a stable leased location across calls.
-        if (query_result.metadata_offload) {
-            results[i] = static_cast<int>(toInt(ErrorCode::NOT_SUPPORTED));
-            get_sessions_.erase(keys[i]);
-            continue;
-        }
-        if (query_result.IsLeaseExpired()) {
-            results[i] = static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-            get_sessions_.erase(keys[i]);
-            continue;
-        }
-
-        const auto *replica =
-            SelectSessionReplica(query_result.replicas, local_endpoints);
-        if (!replica) {
-            LOG(ERROR) << "No supported complete replica for key: " << keys[i];
-            results[i] = static_cast<int>(toInt(ErrorCode::INVALID_REPLICA));
-            get_sessions_.erase(keys[i]);
-            continue;
-        }
-
-        get_sessions_.erase(keys[i]);
-        get_sessions_.emplace(keys[i],
-                              FilterQueryResult(query_result, *replica));
-        results[i] = 0;
     }
+
+    const auto &requested = cache ? missing : keys;
+    if (!requested.empty()) {
+        std::vector<SessionQuery> prepared;
+        try {
+            prepared = PrepareGetSessions(*client, requested, cache.get());
+        } catch (const std::exception &e) {
+            LOG(ERROR) << "Get Session preparation failed: " << e.what();
+        }
+        const auto endpoints = client->GetLocalEndpoints();
+        std::lock_guard lock(session_mutex_);
+        auto now = std::chrono::steady_clock::now();
+        for (size_t j = 0; j < requested.size(); ++j) {
+            const auto &key = requested[j];
+            const size_t i = cache ? owners[j] : j;
+            if (cache) {
+                auto pending = pending_get_starts_.find(key);
+                if (pending == pending_get_starts_.end() ||
+                    pending->second != starts[i]) {
+                    starts[i]->completion.set_value(
+                        toInt(ErrorCode::INVALID_PARAMS));
+                    continue;
+                }
+                pending_get_starts_.erase(pending);
+            }
+            get_sessions_.erase(key);
+            if (closed_ || prepared.size() != requested.size()) {
+                results[i] = toInt(ErrorCode::RPC_FAIL);
+            } else if (!prepared[j]) {
+                results[i] = toInt(prepared[j].error());
+            } else if (auto *file = prepared[j]->MetadataOffload()) {
+                if (file->pin) {
+                    file->pin->idle_deadline = now + cache->ttl;
+                    get_sessions_.emplace(key, *prepared[j]);
+                } else {
+                    results[i] = toInt(ErrorCode::NOT_SUPPORTED);
+                }
+            } else if (prepared[j]->IsLeaseExpired(now)) {
+                results[i] = toInt(ErrorCode::LEASE_EXPIRED);
+            } else if (auto *replica = SelectSessionReplica(
+                           prepared[j]->replicas, endpoints)) {
+                get_sessions_.emplace(
+                    key, FilterQueryResult(*prepared[j], *replica));
+            } else {
+                results[i] = toInt(ErrorCode::INVALID_REPLICA);
+            }
+            if (cache) starts[i]->completion.set_value(results[i]);
+        }
+    }
+    // Join only after publishing every key owned by this call.
+    for (size_t i = 0; i < starts.size(); ++i)
+        if (starts[i]) results[i] = starts[i]->result.get();
     return results;
 }
 
@@ -7345,7 +7529,9 @@ RealClient::prepare_session_range_read_requests(
 
         auto session = get_sessions_.find(keys[request_index]);
         if (session == get_sessions_.end()) continue;
-        if (session->second.IsLeaseExpired(validation_time)) {
+        const auto *file = session->second.MetadataOffload();
+        if (file ? validation_time >= file->pin->idle_deadline
+                 : session->second.IsLeaseExpired(validation_time)) {
             get_sessions_.erase(session);
             results[request_index] =
                 static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
@@ -7397,6 +7583,9 @@ RealClient::prepare_session_range_read_requests(
             continue;
         }
 
+        if (file)
+            file->pin->idle_deadline =
+                validation_time + metadata_offload_cache_->ttl;
         requests.push_back(SessionRangeReadRequest{
             keys[request_index], request_index, replica, session->second,
             std::vector<void *>(buffers.begin(), buffers.end()),
@@ -7414,6 +7603,8 @@ RealClient::classify_session_range_read_requests(
     for (auto &request : requests) {
         if (request.selected_replica.is_memory_replica()) {
             read_plan.memory_requests.push_back(std::move(request));
+        } else if (request.selected_replica.metadata_offload()) {
+            read_plan.metadata_offload_requests.push_back(std::move(request));
         } else if (request.selected_replica.is_dfs_replica()) {
             read_plan.dfs_requests.push_back(std::move(request));
         } else if (request.selected_replica.is_local_disk_replica()) {
@@ -7971,7 +8162,12 @@ void RealClient::mark_get_session_lease_expired_locked(
     const SessionRangeReadRequest &request, std::vector<int> &results) {
     results[request.result_index] =
         static_cast<int>(toInt(ErrorCode::LEASE_EXPIRED));
-    get_sessions_.erase(request.object_key);
+    // A renewal may have installed a new location (including a local pin)
+    // while the previous transfer was in flight.
+    auto current = get_sessions_.find(request.object_key);
+    if (current != get_sessions_.end() &&
+        current->second.lease_timeout == request.lease_deadline)
+        get_sessions_.erase(current);
 }
 
 void RealClient::fail_file_backed_requests_for_key(
@@ -8002,6 +8198,16 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
         classify_session_range_read_requests(std::move(requests), results);
 
     execute_session_memory_range_reads(read_plan.memory_requests, results);
+    for (const auto &request : read_plan.metadata_offload_requests) {
+        // Admission under session_mutex_ acquired a strong reference. End
+        // or idle expiry can now drop the Session without cancelling this I/O.
+        const auto &pin = request.selected_replica.metadata_offload()->pin;
+        auto copied =
+            scatter_session_range_read(request, pin->buffer->ptr(), 0);
+        results[request.result_index] =
+            copied ? static_cast<int>(request.transferred_bytes)
+                   : static_cast<int>(toInt(copied.error()));
+    }
     execute_session_dfs_range_reads(read_plan.dfs_requests, results);
     execute_session_local_disk_range_reads(read_plan.local_disk_requests,
                                            results);
@@ -8012,6 +8218,7 @@ std::vector<int> RealClient::batch_get_into_multi_buffer_ranges(
 int RealClient::batch_get_session_end(const std::vector<std::string> &keys) {
     std::lock_guard<std::mutex> lock(session_mutex_);
     for (const auto &key : keys) {
+        pending_get_starts_.erase(key);
         get_sessions_.erase(key);
     }
     return 0;
@@ -8646,8 +8853,7 @@ RealClient::batch_get_into_multi_buffers_internal(
             for (size_t j = 0; j < buffers.size(); ++j) {
                 key_slices.emplace_back(Slice{buffers[j], sizes[j]});
             }
-        } else if (replica.is_local_disk_replica() ||
-                   replica.is_disk_replica() || replica.is_dfs_replica()) {
+        } else if (replica.is_local_disk_replica() || IsFileBacked(replica)) {
             // LOCAL_DISK: GPU buffers passed directly as scatter-gather slices
             // (zero-copy). DISK/DFS use a contiguous temp buffer at read time.
             if (valid_local_disk_ops.count(key)) {
@@ -9184,7 +9390,7 @@ std::vector<Replica::Descriptor> RealClient::get_replica_desc(
         return replica_list;
     }
     // Do not export a local sizing hint as a Master replica descriptor.
-    if (query_result->metadata_offload) return {};
+    if (query_result->MetadataOffload()) return {};
     const std::vector<Replica::Descriptor> &replica_list =
         query_result.value().replicas;
     if (replica_list.empty()) {
@@ -9205,7 +9411,7 @@ RealClient::batch_get_replica_desc(const std::vector<std::string> &keys) {
     }
 
     for (size_t i = 0; i < query_results.size(); ++i) {
-        if (query_results[i] && query_results[i]->metadata_offload) continue;
+        if (query_results[i] && query_results[i]->MetadataOffload()) continue;
         if (query_results[i]) {
             replica_map[keys[i]] = query_results[i].value().replicas;
         } else {

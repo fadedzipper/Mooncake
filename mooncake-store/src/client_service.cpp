@@ -1406,14 +1406,10 @@ tl::expected<QueryResult, ErrorCode> Client::QueryMetadataOffload(
 
     auto size = metadata_offload_backend_->Query(key);
     if (!size) return tl::unexpected(size.error());
-    // Reuse the file-backed buffer sizing and scatter paths locally. No
-    // Master offset or lease exists, so this hint must never be cached.
-    DistributedFSDescriptor hint;
-    hint.object_size = *size;
     Replica::Descriptor replica;
-    replica.descriptor_variant = std::move(hint);
+    replica.descriptor_variant = MetadataOffloadDescriptor{*size, nullptr};
     replica.status = ReplicaStatus::COMPLETE;
-    return QueryResult({std::move(replica)}, {}, std::nullopt, tenant_id, true);
+    return QueryResult({std::move(replica)}, {}, std::nullopt, tenant_id);
 }
 
 tl::expected<QueryResult, ErrorCode> Client::Query(
@@ -1618,19 +1614,18 @@ tl::expected<std::vector<std::string>, ErrorCode> Client::BatchReplicaClear(
 tl::expected<void, ErrorCode> Client::ReadMetadataOffload(
     const std::string& key, const QueryResult& query,
     std::span<const Slice> slices, std::optional<uint64_t> offset) const {
-    if (!metadata_offload_backend_ ||
-        query.resolved_tenant_id != master_client_.tenant_id() ||
-        query.replicas.size() != 1 || !query.replicas.front().is_dfs_replica())
+    const auto* file = query.MetadataOffload();
+    if (!metadata_offload_backend_ || !file ||
+        query.resolved_tenant_id != master_client_.tenant_id())
         return tl::unexpected(ErrorCode::INVALID_REPLICA);
-    return metadata_offload_backend_->Read(
-        key, slices, query.replicas.front().get_dfs_descriptor().object_size,
-        offset);
+    return metadata_offload_backend_->Read(key, slices, file->object_size,
+                                           offset);
 }
 
 tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices) {
-    if (query_result.metadata_offload)
+    if (query_result.MetadataOffload())
         return ReadMetadataOffload(object_key, query_result, slices);
     // Select a complete replica for this request's destination.
     Replica::Descriptor replica;
@@ -1713,7 +1708,7 @@ tl::expected<void, ErrorCode> Client::Get(const std::string& object_key,
                                           const QueryResult& query_result,
                                           std::vector<Slice>& slices,
                                           uint64_t src_offset) {
-    if (query_result.metadata_offload)
+    if (query_result.MetadataOffload())
         return ReadMetadataOffload(object_key, query_result, slices,
                                    src_offset);
     Replica::Descriptor replica;
@@ -1839,7 +1834,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         }
 
         // Finish lease-bound transfers before doing synchronous file reads.
-        if (query_result.metadata_offload) continue;
+        if (query_result.MetadataOffload()) continue;
 
         // Select a complete replica for this key's destination.
         Replica::Descriptor replica;
@@ -2072,7 +2067,7 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchGet(
         std::chrono::steady_clock::now();
     for (size_t i = 0; i < object_keys.size(); ++i) {
         if (!results[i]) continue;
-        if (query_results[i].metadata_offload) {
+        if (query_results[i].MetadataOffload()) {
             const auto& key = object_keys[i];
             results[i] =
                 ReadMetadataOffload(key, query_results[i], slices.at(key));
@@ -3796,9 +3791,6 @@ std::vector<tl::expected<void, ErrorCode>> Client::BatchPut(
     SubmitTransfers(ops,
                     group_by_target || client_cfg.prefer_alloc_in_same_node);
     WaitForTransfers(ops);
-    if (client_cfg.MetadataOffloadReplicaNum() == 1) {
-        WriteMetadataOffload(ops, MetadataOffloadWriteMode::CreateOnly);
-    }
     SubmitDfsWrites(ops);
     auto us = std::chrono::duration_cast<std::chrono::microseconds>(
                   std::chrono::steady_clock::now() - t0)
@@ -4499,9 +4491,10 @@ tl::expected<void, ErrorCode> Client::UnmountLocalDiskSegment() {
 }
 
 tl::expected<void, ErrorCode> Client::OffloadObjectHeartbeat(
-    bool enable_offloading, std::vector<OffloadTaskItem>& offloading_objects) {
-    auto response =
-        master_client_.OffloadObjectHeartbeat(client_id_, enable_offloading);
+    bool enable_offloading, std::vector<OffloadTaskItem>& offloading_objects,
+    OffloadTarget target) {
+    auto response = master_client_.OffloadObjectHeartbeat(
+        client_id_, enable_offloading, target);
     if (!response) {
         LOG(ERROR) << "OffloadObjectHeartbeat failed, error code is "
                    << response.error();
