@@ -248,6 +248,11 @@ struct RpcNameTraits<&WrappedMasterService::OffloadObjectHeartbeat> {
 };
 
 template <>
+struct RpcNameTraits<&WrappedMasterService::MetadataOffloadHeartbeat> {
+    static constexpr const char* value = "MetadataOffloadHeartbeat";
+};
+
+template <>
 struct RpcNameTraits<&WrappedMasterService::ReportSsdCapacity> {
     static constexpr const char* value = "ReportSsdCapacity";
 };
@@ -1222,15 +1227,20 @@ tl::expected<UUID, ErrorCode> MasterClient::CreateMoveTask(
 
 tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
 MasterClient::OffloadObjectHeartbeat(const UUID& client_id,
-                                     bool enable_offloading) {
+                                     bool enable_offloading,
+                                     OffloadTarget target) {
     ScopedVLogTimer timer(1, "MasterClient::OffloadObjectHeartbeat");
     timer.LogRequest("client_id=", client_id,
                      ", enable_offloading=", enable_offloading);
 
-    auto result =
-        invoke_rpc<&WrappedMasterService::OffloadObjectHeartbeat,
-                   std::vector<OffloadTaskItem>>(client_id, enable_offloading);
-    return result;
+    if (target == OffloadTarget::METADATA_OFFLOAD) {
+        return invoke_rpc<&WrappedMasterService::MetadataOffloadHeartbeat,
+                          std::vector<OffloadTaskItem>>(client_id,
+                                                        enable_offloading);
+    }
+    return invoke_rpc<&WrappedMasterService::OffloadObjectHeartbeat,
+                      std::vector<OffloadTaskItem>>(client_id,
+                                                    enable_offloading);
 }
 
 tl::expected<bool, ErrorCode> MasterClient::PollRemoveAll() {

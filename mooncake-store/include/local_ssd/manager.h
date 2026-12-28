@@ -40,6 +40,11 @@ class LocalSsdTaskMailbox {
     bool enable_offloading_ GUARDED_BY(mutex_);
     std::unordered_map<std::string, OffloadTaskItem> pending_offloads_
         GUARDED_BY(mutex_);
+    // Metadata tasks remain claimed until their owner acknowledges completion.
+    // A lost heartbeat/ack can then be replayed without dropping the source
+    // pin.
+    std::unordered_map<std::string, OffloadTaskItem> claimed_offloads_
+        GUARDED_BY(mutex_);
     // Dedup map + recency order. seq is monotone; enqueue, a duplicate
     // enqueue, and TouchPromotion all re-mark the entry with a fresh seq, so
     // TakePromotions can deliver the most-recently-touched key first instead

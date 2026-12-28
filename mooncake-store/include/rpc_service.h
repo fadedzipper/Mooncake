@@ -246,6 +246,8 @@ class WrappedMasterService {
 
     tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
     OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading);
+    tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
+    MetadataOffloadHeartbeat(const UUID& client_id, bool enabled);
 
     tl::expected<bool, ErrorCode> PollRemoveAll(const UUID& client_id);
 

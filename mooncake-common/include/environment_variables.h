@@ -129,6 +129,13 @@ struct DfsEnablementEnvironmentVariables {
     MC_DEFINE_ENV_VAR(bool, MOONCAKE_DFS_ENABLED);
 };
 
+struct MetadataOffloadEnvironmentVariables {
+    MC_DEFINE_ENV_VAR(std::string, MOONCAKE_METADATA_OFFLOAD_ROOT);
+    MC_DEFINE_ENV_VAR(uint64_t, MOONCAKE_METADATA_OFFLOAD_CACHE_SIZE);
+    MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_METADATA_OFFLOAD_SESSION_TTL_MS);
+    MC_DEFINE_ENV_VAR(uint32_t, MOONCAKE_METADATA_OFFLOAD_READ_THREADS);
+};
+
 struct DistributedStorageEnvironmentVariables {
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DFS_ROOT_DIR);
     MC_DEFINE_ENV_VAR(std::string, MOONCAKE_DISTRIBUTED_ROOT_DIR);

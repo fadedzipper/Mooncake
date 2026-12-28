@@ -139,6 +139,12 @@ struct ReplicateConfig {
         per_key_preferred_hca_names;
     // Per-key opaque residency affinity metadata.
     struct_pack::compatible<std::vector<std::string>, 4> residency_affinity_ids;
+    // Forwarded with the request. Only the client writes this file copy.
+    struct_pack::compatible<size_t, 5> metadata_offload_replica_num;
+
+    size_t MetadataOffloadReplicaNum() const {
+        return metadata_offload_replica_num.value_or(0);
+    }
 
     bool HasValidKeyHints(size_t key_count) const {
         return (!group_ids || group_ids->size() == key_count) &&
@@ -233,6 +239,8 @@ struct ReplicateConfig {
         os << "ReplicateConfig: { replica_num: " << config.replica_num
            << ", nof_replica_num: " << config.nof_replica_num
            << ", dfs_replica_num: " << config.dfs_replica_num
+           << ", metadata_offload_replica_num: "
+           << config.MetadataOffloadReplicaNum()
            << ", soft_pin_action: " << config.soft_pin_action
            << ", soft_pin_ttl_ms: ";
         if (config.soft_pin_ttl_ms.has_value()) {
@@ -360,6 +368,16 @@ struct DistributedFSDescriptor {
 
 struct DfsReplicaData {
     DistributedFSDescriptor descriptor;
+};
+
+struct MetadataOffloadPin;
+
+// Client-only file hint. A successful Get Session additionally holds a
+// process-local snapshot, never a location to publish to other clients.
+struct MetadataOffloadDescriptor {
+    uint64_t object_size = 0;
+    std::shared_ptr<MetadataOffloadPin> pin;
+    YLT_REFL(MetadataOffloadDescriptor, object_size);
 };
 
 struct MemoryDescriptor {
@@ -762,12 +780,17 @@ class Replica {
     struct Descriptor {
         ReplicaID id{0};
         std::variant<MemoryDescriptor, NoFDescriptor, DiskDescriptor,
-                     LocalDiskDescriptor, DistributedFSDescriptor>
+                     LocalDiskDescriptor, DistributedFSDescriptor,
+                     MetadataOffloadDescriptor>
             descriptor_variant;
         ReplicaStatus status;
         YLT_REFL(Descriptor, id, descriptor_variant, status);
 
         // Helper functions
+        const MetadataOffloadDescriptor* metadata_offload() const noexcept {
+            return std::get_if<MetadataOffloadDescriptor>(&descriptor_variant);
+        }
+
         bool is_memory_replica() noexcept {
             return std::holds_alternative<MemoryDescriptor>(descriptor_variant);
         }

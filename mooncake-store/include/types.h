@@ -264,17 +264,24 @@ static constexpr int DEFAULT_CLIENT_HTTP_PORT = 9300;
 static constexpr size_t DEFAULT_SSD_PREFETCH_COOLDOWN_SEC = 5;
 static constexpr size_t DEFAULT_SSD_PREFETCH_DEDUP_TTL_SEC = 30;
 
+enum class OffloadTarget : uint8_t { LOCAL_DISK, METADATA_OFFLOAD };
+
 struct OffloadTaskItem {
     std::string tenant_id;
     std::string key;
     int64_t size;
 
+    // Only immutable Put tasks carry the pinned source. A fresh Put allocates
+    // a new replica ID, so this also identifies the publication on retry.
+    struct_pack::compatible<uint64_t, 1> metadata_source_id{};
+
     bool operator==(const OffloadTaskItem& other) const {
         return tenant_id == other.tenant_id && key == other.key &&
-               size == other.size;
+               size == other.size &&
+               metadata_source_id == other.metadata_source_id;
     }
 };
-YLT_REFL(OffloadTaskItem, tenant_id, key, size);
+YLT_REFL(OffloadTaskItem, tenant_id, key, size, metadata_source_id);
 
 struct PromotionTaskItem {
     std::string tenant_id;

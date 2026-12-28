@@ -2229,12 +2229,13 @@ void MasterService::EraseMetadata(
         if (source != nullptr) {
             source->dec_refcnt();
         }
+        auto& queues = OffloadQueues(state.offloading_task->target);
         state.offloading_task.reset();
 
         // The mailbox entry must be dropped too, otherwise the next
         // OffloadObjectHeartbeat drains a task-less key back to the client and
         // produces an orphan bucket.
-        local_ssd_manager_.RemoveOffloadFromAll(tenant_id, key);
+        queues.RemoveOffloadFromAll(tenant_id, key);
     }
     if (state.replication_task) {
         auto source =
@@ -2684,6 +2685,7 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
         }
 
         if (!job.local_ssd_unregistered) {
+            metadata_offload_queues_.UnregisterClient(job.client_id);
             auto capacity = local_ssd_manager_.UnregisterClient(job.client_id);
             if (capacity && *capacity > 0) {
                 MasterMetricManager::instance().dec_total_file_capacity(
@@ -5450,10 +5452,15 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
             accessor.Erase();
         }
 
-        return AllocateAndInsertMetadata(
+        auto allocated = AllocateAndInsertMetadata(
             accessor, client_id, slice_length, config, plan->writer_host_id,
             plan->group_id, plan->residency_affinity_id, now,
             plan->soft_pin_request, std::nullopt, dfs_allocation_failed);
+        if (allocated) {
+            accessor.GetState().pending_metadata_offload =
+                config.MetadataOffloadReplicaNum() == 1;
+        }
+        return allocated;
     };
 
     // Tenant over-quota remains a background-eviction concern. Bucket-count
@@ -5593,11 +5600,15 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
         metadata.MutablePart(0).SetChecksum(object_meta.object_checksum);
     }
 
-    if (replica_type != ReplicaType::DFS && enable_offload_ &&
-        !offload_on_evict_ && !metadata.HasReplica([](const Replica& replica) {
+    auto& state = accessor.GetState();
+    const bool to_shared = state.pending_metadata_offload;
+    if (!state.offloading_task && replica_type != ReplicaType::DFS &&
+        (to_shared || (enable_offload_ && !offload_on_evict_)) &&
+        !metadata.HasReplica([](const Replica& replica) {
             return replica.is_dfs_replica() && replica.is_processing();
         })) {
-        auto& state = accessor.GetState();
+        const auto target = to_shared ? OffloadTarget::METADATA_OFFLOAD
+                                      : OffloadTarget::LOCAL_DISK;
         // One marker covers every mirror pushed below, so the mirrors are
         // collected before the marker is recorded.
         std::optional<ReplicaID> source_id;
@@ -5606,18 +5617,24 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
             [](const Replica& replica) {
                 return replica.is_completed() && replica.is_memory_replica();
             },
-            [this, &object_id, &source_id, &mirror_clients](Replica& replica) {
-                auto result =
-                    PushOffloadingQueue(object_id, replica, &mirror_clients);
+            [this, &object_id, &source_id, &mirror_clients,
+             target](Replica& replica) {
+                if (target == OffloadTarget::METADATA_OFFLOAD && source_id)
+                    return;
+                auto result = PushOffloadingQueue(object_id, replica,
+                                                  &mirror_clients, target);
                 if (result && !source_id.has_value()) {
                     replica.inc_refcnt();
                     source_id = replica.id();
                 }
             });
-        if (source_id.has_value() && !state.offloading_task) {
+        if (source_id) {
             state.offloading_task =
                 OffloadingTask{*source_id, std::chrono::system_clock::now(),
-                               std::move(mirror_clients)};
+                               std::move(mirror_clients), target};
+        } else if (to_shared) {
+            LOG_EVERY_N(WARNING, 100)
+                << "No owner accepted metadata offload for key=" << key;
         }
     }
 
@@ -6095,6 +6112,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                             now + put_start_release_timeout_sec_);
                     }
                     state.is_processing = false;
+                    state.pending_metadata_offload = false;
 
                     // If no COMPLETE replicas survive the preemption, this key
                     // effectively does not exist — fall through to Case A.
@@ -7398,8 +7416,8 @@ auto MasterService::RemoveObject(const std::string& key,
         weight_manager_.IsManagedGroup(metadata.group_id)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    auto removable = CheckRemovable(metadata, accessor.GetState(), force,
-                                    std::chrono::system_clock::now());
+    auto removable =
+        accessor.PrepareKeyedRemove(force, std::chrono::system_clock::now());
     if (!removable) {
         LogRemoveRefused(key, removable.error());
         return removable;
@@ -7478,6 +7496,11 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
         if (weight_manager_.IsManagedGroup(metadata.group_id)) {
             return false;
         }
+        // Bulk removal only inspects candidates here, never cancel from
+        // the read cursor while an owner could be publishing this key.
+        if (state.offloading_task &&
+            state.offloading_task->target == OffloadTarget::METADATA_OFFLOAD)
+            return false;
         auto checked = CheckRemovable(metadata, state, force, now);
         if (!checked) {
             VLOG(1) << "key=" << key << ", action=remove_skipped"
@@ -7708,8 +7731,7 @@ auto MasterService::BatchRemove(const std::vector<std::string>& keys,
         }
 
         auto& metadata = accessor.Get();
-        auto removable =
-            CheckRemovable(metadata, accessor.GetState(), force, now);
+        auto removable = accessor.PrepareKeyedRemove(force, now);
         if (!removable) {
             LogRemoveRefused(key, removable.error());
             results[original_idx] = removable;
@@ -8326,8 +8348,21 @@ bool MasterService::HasMountedLocalDiskSegment(const UUID& client_id) {
     return local_ssd_manager_.GetUsage(client_id).has_value();
 }
 
+// A stale completion must not unpin a different publication of the same key.
+// Local SSD notifications can also come from a rescan without a source ID.
+static bool MatchesOffloadTask(const OffloadingTask& active,
+                               const OffloadTaskItem& item, const UUID& owner) {
+    if (active.target == OffloadTarget::LOCAL_DISK)
+        return !item.metadata_source_id;
+    return item.metadata_source_id &&
+           *item.metadata_source_id == active.source_id &&
+           active.mirror_clients.size() == 1 &&
+           active.mirror_clients.front() == owner;
+}
+
 auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
-                                           bool enable_offloading)
+                                           bool enable_offloading,
+                                           OffloadTarget target)
     -> tl::expected<std::vector<OffloadTaskItem>, ErrorCode> {
     const auto record = FindClientRecord(client_id);
     auto serving_guard =
@@ -8336,10 +8371,20 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    auto pending = local_ssd_manager_.SetOffloadingAndTakePending(
-        client_id, enable_offloading);
+    auto& queues = OffloadQueues(target);
+    auto pending =
+        queues.SetOffloadingAndTakePending(client_id, enable_offloading);
+    // The first heartbeat registers just a mailbox, including after a restart.
+    // No Local SSD segment or capacity is advertised for a shared filesystem.
+    if (!pending && target == OffloadTarget::METADATA_OFFLOAD &&
+        pending.error() == ErrorCode::SEGMENT_NOT_FOUND && enable_offloading) {
+        auto err = queues.RegisterClient(client_id, true);
+        if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_ALREADY_EXISTS)
+            return tl::unexpected(err);
+        return std::vector<OffloadTaskItem>{};
+    }
     if (!pending) {
-        LOG(ERROR) << "Local disk segment not found with client id = "
+        LOG(ERROR) << "Offload mailbox not found with client id = "
                    << client_id;
         return tl::make_unexpected(pending.error());
     }
@@ -8357,7 +8402,8 @@ auto MasterService::OffloadObjectHeartbeat(const UUID& client_id,
         MetadataAccessorRW accessor(this, object_id);
         if (accessor.Exists()) {
             auto& offloading_task = accessor.GetState().offloading_task;
-            if (offloading_task) {
+            if (offloading_task &&
+                MatchesOffloadTask(*offloading_task, task, client_id)) {
                 auto source =
                     accessor.Get().GetReplicaByID(offloading_task->source_id);
                 if (source) {
@@ -8440,25 +8486,28 @@ auto MasterService::NotifyOffloadSuccess(
         const auto request_object_id =
             MakeObjectIdentityForRequest(task.key, task_tenant);
 
-        // NACK sentinel: offload failed on worker. Clean up the
-        // offloading_task + dec_refcnt but skip AddReplica.
-        if (metadata.data_size < 0) {
+        // A shared-file completion (success or failure) only releases the
+        // pinned source. A Local SSD NACK uses the same cleanup path.
+        if (task.metadata_source_id || metadata.data_size < 0) {
             std::shared_lock<std::shared_mutex> shared_lock(
                 master_state_mutex_);
             MetadataAccessorRW accessor(this, request_object_id);
-            if (accessor.Exists()) {
-                auto& offloading_task = accessor.GetState().offloading_task;
-                if (offloading_task) {
-                    auto source = accessor.Get().GetReplicaByID(
-                        offloading_task->source_id);
-                    if (source != nullptr) {
-                        source->dec_refcnt();
-                    }
-                    offloading_task.reset();
-                    MasterMetricManager::instance().inc_offload_failed(
-                        UuidToString(client_id));
-                }
+            if (!accessor.Exists()) continue;
+            auto& active = accessor.GetState().offloading_task;
+            if (!active || !MatchesOffloadTask(*active, task, client_id))
+                continue;
+            if (task.metadata_source_id) {
+                metadata_offload_queues_.RemoveOffload(client_id, task_tenant,
+                                                       task.key);
             }
+            if (auto* source = accessor.Get().GetReplicaByID(active->source_id))
+                source->dec_refcnt();
+            active.reset();
+            auto& metrics = MasterMetricManager::instance();
+            if (metadata.data_size < 0)
+                metrics.inc_offload_failed(UuidToString(client_id));
+            else
+                metrics.inc_offload_completed(UuidToString(client_id));
             continue;
         }
 
@@ -8492,6 +8541,9 @@ auto MasterService::NotifyOffloadSuccess(
                 auto& obj_metadata = accessor.Get();
                 const auto previous_kv_media = KvMediaSnapshot(obj_metadata);
                 auto& offloading_task = accessor.GetState().offloading_task;
+                if (offloading_task &&
+                    offloading_task->target == OffloadTarget::METADATA_OFFLOAD)
+                    continue;
                 if (offloading_task &&
                     replica.type() != ReplicaType::LOCAL_DISK) {
                     LOG(ERROR) << "Invalid replica type: " << replica.type()
@@ -8601,7 +8653,7 @@ auto MasterService::NotifyOffloadSuccess(
 
 tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
     const ObjectIdentity& object_id, Replica& replica,
-    std::vector<UUID>* mirror_clients) {
+    std::vector<UUID>* mirror_clients, OffloadTarget target) {
     const auto& segment_names = replica.get_segment_names();
     // No source segment names means there is no usable source segment to
     // offload from. Returning a silent {} here caused the caller to record an
@@ -8654,12 +8706,14 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         }
         const int64_t size =
             source_descriptor.get_memory_descriptor().buffer_descriptor.size_;
-        auto err = local_ssd_manager_.EnqueueOffload(
-            *client_id,
-            OffloadTaskItem{.tenant_id = object_id.tenant_id.value(),
-                            .key = object_id.user_key,
-                            .size = size},
-            offloading_queue_limit_);
+        OffloadTaskItem item{.tenant_id = object_id.tenant_id.value(),
+                             .key = object_id.user_key,
+                             .size = size};
+        if (target == OffloadTarget::METADATA_OFFLOAD) {
+            item.metadata_source_id = replica.id();
+        }
+        auto err = OffloadQueues(target).EnqueueOffload(
+            *client_id, std::move(item), offloading_queue_limit_);
         if (err == ErrorCode::SEGMENT_NOT_FOUND) {
             return tl::make_unexpected(ErrorCode::UNABLE_OFFLOADING);
         }
@@ -8675,6 +8729,7 @@ tl::expected<void, ErrorCode> MasterService::PushOffloadingQueue(
         }
         client_id_str = UuidToString(*client_id);
         any_enqueued = true;
+        if (target == OffloadTarget::METADATA_OFFLOAD) break;
     }
     // Every segment name was nullopt (or EnqueueOffload found no usable
     // segment), so nothing was enqueued. Same invariant as the empty case:
@@ -8698,8 +8753,9 @@ bool MasterService::CancelQueuedOffloadTask(ObjectMetadata& metadata,
         return false;
     }
 
-    if (!local_ssd_manager_.CancelOffloadsIfAllPending(
-            mirror_clients, object_id.tenant_id, object_id.user_key)) {
+    if (!OffloadQueues(offloading_task->target)
+             .CancelOffloadsIfAllPending(mirror_clients, object_id.tenant_id,
+                                         object_id.user_key)) {
         return false;
     }
 
@@ -9941,6 +9997,16 @@ void MasterService::DiscardExpiredProcessingReplicas(
             continue;
         }
         auto source = accessor.Get().GetReplicaByID(task->source_id);
+        if (task->target == OffloadTarget::METADATA_OFFLOAD) {
+            if (source && !source->has_invalid_mem_handle()) {
+                // A slow filesystem can outlive the queue TTL. Only cancel
+                // work that has not yet been claimed by the DRAM owner.
+                CancelQueuedOffloadTask(accessor.Get(), accessor.GetState(),
+                                        ObjectIdentity{tenant_id, key});
+                continue;
+            }
+            metadata_offload_queues_.RemoveOffloadFromAll(tenant_id, key);
+        }
         if (source != nullptr) {
             source->dec_refcnt();
         }

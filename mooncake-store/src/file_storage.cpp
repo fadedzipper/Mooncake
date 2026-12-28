@@ -7,6 +7,9 @@
 #include <vector>
 
 #include "aligned_client_buffer.h"
+#include "environ.h"
+#include "environment_variables.h"
+#include "storage/metadata_offload/metadata_offload_storage_backend.h"
 #include "storage_backend.h"
 #include "storage/distributed/distributed_storage_backend.h"
 #include "client_metric.h"
@@ -115,11 +118,41 @@ FileStorage::FileStorage(const FileStorageConfig& config,
 #endif
 }
 
+// A DRAM owner needs only the worker, not an SSD read arena or disk backend.
+FileStorage::FileStorage(std::shared_ptr<Client> client)
+    : client_(std::move(client)) {}
+
+tl::expected<void, ErrorCode> FileStorage::InitMetadataOffloadStorage() {
+    config_.heartbeat_interval_seconds =
+        Environ::ReadOr(FileStorageEnvironmentVariables::
+                            MOONCAKE_OFFLOAD_HEARTBEAT_INTERVAL_SECONDS,
+                        config_.heartbeat_interval_seconds);
+    if (!config_.heartbeat_interval_seconds || !client_ ||
+        !client_->GetMetadataOffloadStorageBackend() || storage_backend_ ||
+        heartbeat_thread_.joinable())
+        return tl::unexpected(ErrorCode::INVALID_PARAMS);
+    // Register before setup returns so the very first Put can be scheduled.
+    auto registered = MetadataOffloadHeartbeat();
+    if (!registered) return registered;
+    StartHeartbeat();
+    return {};
+}
+
 FileStorage::~FileStorage() {
     LOG(INFO) << "Shutdown FileStorage...";
-    heartbeat_running_ = false;
+    {
+        std::lock_guard lock(heartbeat_mutex_);
+        heartbeat_running_ = false;
+    }
+    heartbeat_cv_.notify_one();
     if (heartbeat_thread_.joinable()) {
         heartbeat_thread_.join();
+        if (!storage_backend_) {
+            // No worker can still be reading the segment. Drop pending pins.
+            std::vector<OffloadTaskItem> unused;
+            (void)client_->OffloadObjectHeartbeat(
+                false, unused, OffloadTarget::METADATA_OFFLOAD);
+        }
     }
     client_buffer_gc_running_ = false;
     if (client_buffer_gc_thread_.joinable()) {
@@ -211,21 +244,31 @@ tl::expected<void, ErrorCode> FileStorage::Init() {
         }
     }
 
+    StartHeartbeat();
+    client_buffer_gc_running_.store(true);
+    client_buffer_gc_thread_ =
+        std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
+    return {};
+}
+
+void FileStorage::StartHeartbeat() {
     heartbeat_running_.store(true);
     heartbeat_thread_ = std::thread([this]() {
         LOG(INFO) << "Starting periodic task with interval: "
                   << config_.heartbeat_interval_seconds
                   << "s, running is: " << heartbeat_running_.load();
         while (heartbeat_running_.load()) {
-            Heartbeat();
-            std::this_thread::sleep_for(
-                std::chrono::seconds(config_.heartbeat_interval_seconds));
+            try {
+                Heartbeat();
+            } catch (const std::exception& ex) {
+                LOG(ERROR) << "Offload heartbeat failed: " << ex.what();
+            }
+            std::unique_lock lock(heartbeat_mutex_);
+            heartbeat_cv_.wait_for(
+                lock, std::chrono::seconds(config_.heartbeat_interval_seconds),
+                [this] { return !heartbeat_running_.load(); });
         }
     });
-    client_buffer_gc_running_.store(true);
-    client_buffer_gc_thread_ =
-        std::thread(&FileStorage::ClientBufferGCThreadFunc, this);
-    return {};
 }
 
 tl::expected<std::shared_ptr<FileStorage::AllocatedBatch>, ErrorCode>
@@ -855,7 +898,65 @@ tl::expected<bool, ErrorCode> FileStorage::IsEnableOffloading() {
     return enable_offloading;
 }
 
+tl::expected<void, ErrorCode> FileStorage::MetadataOffloadHeartbeat() {
+    std::vector<OffloadTaskItem> tasks;
+    auto fetched = client_->OffloadObjectHeartbeat(
+        true, tasks, OffloadTarget::METADATA_OFFLOAD);
+    if (!fetched || tasks.empty()) return fetched;
+
+    // A storage process may own segments for several tenants. Use the same
+    // tenant root and user key as the requesting client's direct read path.
+    std::unordered_map<std::string, std::vector<OffloadTaskItem>> tenants;
+    for (auto& task : tasks) tenants[task.tenant_id].push_back(std::move(task));
+
+    for (const auto& [tenant, batch] : tenants) {
+        auto backend = client_->GetMetadataOffloadStorageBackend();
+        if (tenant != client_->tenant_id()) {
+            auto opened =
+                MetadataOffloadStorageBackend::OpenFromEnvironment(tenant);
+            backend = opened ? *opened : nullptr;
+        }
+
+        std::vector<std::string> keys;
+        keys.reserve(batch.size());
+        for (const auto& task : batch) keys.push_back(task.key);
+        std::unordered_map<std::string, std::vector<Slice>> objects;
+        auto queried = BatchQuerySegmentSlices(keys, tenant, objects, batch);
+        std::vector<StorageObjectMetadata> results(batch.size());
+        for (size_t i = 0; i < batch.size(); ++i) {
+            results[i].data_size = -1;  // existing offload NACK convention
+            auto it = objects.find(batch[i].key);
+            if (!backend || !queried || it == objects.end()) continue;
+            try {
+                auto written =
+                    backend->Write(batch[i].key, it->second,
+                                   MetadataOffloadWriteMode::CreateOnly);
+                if (written) {
+                    results[i].data_size = batch[i].size;
+                } else {
+                    LOG(WARNING)
+                        << "Metadata offload failed for key=" << batch[i].key
+                        << ", error=" << written.error();
+                }
+            } catch (const std::exception& ex) {
+                LOG(WARNING)
+                    << "Metadata offload failed for key=" << batch[i].key
+                    << ", error=" << ex.what();
+            }
+        }
+        auto ack = client_->NotifyOffloadSuccess(batch, results);
+        if (!ack) {
+            LOG(WARNING)
+                << "Metadata offload completion will retry on next heartbeat: "
+                << ack.error();
+            return ack;
+        }
+    }
+    return {};
+}
+
 tl::expected<void, ErrorCode> FileStorage::Heartbeat() {
+    if (!storage_backend_) return MetadataOffloadHeartbeat();
     if (client_ == nullptr) {
         LOG(ERROR) << "client is nullptr";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -1374,8 +1475,13 @@ tl::expected<void, ErrorCode> FileStorage::BatchLoadSpans(
 
 tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
     const std::vector<std::string>& keys, const std::string& tenant_id,
-    std::unordered_map<std::string, std::vector<Slice>>& batched_slices) {
-    auto batched_query_results = client_->BatchQuery(keys, tenant_id);
+    std::unordered_map<std::string, std::vector<Slice>>& batched_slices,
+    std::span<const OffloadTaskItem> sources) {
+    // The shared-file worker already holds a source pin. A new read lease
+    // would unnecessarily delay a subsequent Remove.
+    auto batched_query_results =
+        sources.empty() ? client_->BatchQuery(keys, tenant_id)
+                        : client_->BatchQueryReadOnly(keys, tenant_id);
     if (batched_query_results.empty()) {
         return {};
     }
@@ -1386,6 +1492,13 @@ tl::expected<void, ErrorCode> FileStorage::BatchQuerySegmentSlices(
                 if (client_->IsReplicaOnLocalMemory(descriptor)) {
                     const auto& memory_descriptor =
                         descriptor.get_memory_descriptor();
+                    if (!sources.empty() &&
+                        (sources[i].metadata_source_id.value_or(0) !=
+                             descriptor.id ||
+                         sources[i].size !=
+                             static_cast<int64_t>(
+                                 memory_descriptor.buffer_descriptor.size_)))
+                        continue;
                     std::vector<Slice> slices;
                     void* slice_ptr = reinterpret_cast<void*>(
                         memory_descriptor.buffer_descriptor.buffer_address_);

@@ -500,7 +500,8 @@ class MasterClient {
      * this segment.
      */
     [[nodiscard]] tl::expected<std::vector<OffloadTaskItem>, ErrorCode>
-    OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading);
+    OffloadObjectHeartbeat(const UUID& client_id, bool enable_offloading,
+                           OffloadTarget target = OffloadTarget::LOCAL_DISK);
 
     /**
      * @brief Poll whether master has requested a full SSD clear.

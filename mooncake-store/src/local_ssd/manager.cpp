@@ -16,11 +16,12 @@ ErrorCode LocalSsdTaskMailbox::EnqueueOffload(OffloadTaskItem task,
     if (!enable_offloading_) {
         return ErrorCode::UNABLE_OFFLOADING;
     }
-    if (pending_offloads_.size() >= limit) {
+    if (pending_offloads_.size() + claimed_offloads_.size() >= limit) {
         return ErrorCode::KEYS_ULTRA_LIMIT;
     }
     auto index = TenantId(task.tenant_id).MakeScopedKey(task.key);
-    if (!pending_offloads_.emplace(std::move(index), std::move(task)).second) {
+    if (claimed_offloads_.contains(index) ||
+        !pending_offloads_.emplace(std::move(index), std::move(task)).second) {
         return ErrorCode::OBJECT_ALREADY_EXISTS;
     }
     return ErrorCode::OK;
@@ -31,18 +32,25 @@ std::vector<OffloadTaskItem> LocalSsdTaskMailbox::SetOffloadingAndTakePending(
     MutexLocker lock(&mutex_);
     enable_offloading_ = enabled;
     std::vector<OffloadTaskItem> tasks;
-    tasks.reserve(pending_offloads_.size());
-    for (auto& [_, task] : pending_offloads_) {
-        tasks.push_back(std::move(task));
+    tasks.reserve(pending_offloads_.size() + claimed_offloads_.size());
+    for (auto& [key, task] : pending_offloads_) {
+        if (enabled && task.metadata_source_id) {
+            claimed_offloads_.emplace(key, std::move(task));
+        } else {
+            tasks.push_back(std::move(task));
+        }
     }
     pending_offloads_.clear();
+    for (const auto& [_, task] : claimed_offloads_) tasks.push_back(task);
+    if (!enabled) claimed_offloads_.clear();
     return tasks;
 }
 
 bool LocalSsdTaskMailbox::RemoveOffload(const TenantId& tenant_id,
                                         std::string_view key) {
     MutexLocker lock(&mutex_);
-    return pending_offloads_.erase(tenant_id.MakeScopedKey(key)) != 0;
+    const auto index = tenant_id.MakeScopedKey(key);
+    return pending_offloads_.erase(index) || claimed_offloads_.erase(index);
 }
 
 ErrorCode LocalSsdTaskMailbox::EnqueuePromotion(PromotionTaskItem task) {
