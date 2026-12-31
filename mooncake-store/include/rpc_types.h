@@ -118,13 +118,18 @@ struct CachedQueryResultResponse {
 };
 YLT_REFL(CachedQueryResultResponse, success, value, error);
 
-/**
- * @brief Response structure for GetStorageConfig operation
- */
+enum class DfsManagementMode : uint8_t {
+    DISABLED = 0,
+    MASTER_MANAGED = 1,
+    METADATA_OFFLOAD = 2,
+};
+
 struct GetStorageConfigResponse {
     std::string fsdir;
     bool enable_disk_eviction;
     uint64_t quota_bytes;
+    // Absent on older masters. Keep the legacy client initialization then.
+    struct_pack::compatible<DfsManagementMode, 1> dfs_mode;
 
     GetStorageConfigResponse() : enable_disk_eviction(true), quota_bytes(0) {}
     GetStorageConfigResponse(const std::string& fsdir_param,
@@ -133,7 +138,8 @@ struct GetStorageConfigResponse {
           enable_disk_eviction(enable_eviction),
           quota_bytes(quota) {}
 };
-YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes);
+YLT_REFL(GetStorageConfigResponse, fsdir, enable_disk_eviction, quota_bytes,
+         dfs_mode);
 
 struct NoFSegmentOwnerInfo {
     UUID segment_id;

@@ -11,6 +11,12 @@
 
 namespace mooncake {
 
+// How a DFS write publishes a completed file at its final name.
+enum class DfsWriteMode {
+    kCreateOnly,       // Put creates a file only if the key is absent.
+    kCreateOrReplace,  // Upsert creates or atomically replaces the file.
+};
+
 struct FileInfo {
     std::string name;
     size_t size;
@@ -39,6 +45,13 @@ class FileSystemAdapter {
 
     virtual tl::expected<void, ErrorCode> DeleteFile(
         const std::string& path) = 0;
+
+    // Create-only leaves the temporary name for the caller to unlink.
+    // A successful create-or-replace consumes the temporary name.
+    virtual tl::expected<void, ErrorCode> PublishFile(
+        const std::string&, const std::string&, DfsWriteMode /*write_mode*/) {
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    }
 
     virtual tl::expected<bool, ErrorCode> FileExists(
         const std::string& path) = 0;

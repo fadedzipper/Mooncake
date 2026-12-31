@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <string>
 #include <unordered_map>
@@ -16,17 +17,20 @@
 
 namespace mooncake {
 
-// Filesystem mode is the descriptor-based shard/offset DFS data path. Object
-// storage remains a separate, logical-key-oriented I/O mode.
+// The mode selects the addressing scheme for the same DFS batch requests.
 enum class DistributedStorageMode {
     kFileSystem,
     kObjectStorage,
+    kMetadataOffloadStorage,
 };
 
 struct DfsWriteRequest {
     std::string key;
     DistributedFSDescriptor descriptor;
     std::vector<Slice> slices;
+    // Metadata offload uses Put semantics by default. Only Upsert may
+    // replace the file currently published for this key.
+    DfsWriteMode write_mode = DfsWriteMode::kCreateOnly;
 };
 
 struct DfsReadRequest {
@@ -63,6 +67,16 @@ class DistributedStorageBackend : public StorageBackendInterface {
 
     DistributedStorageMode GetStorageMode() const { return storage_mode_; }
 
+    // DFS metadata offload stores one file per key on the shared filesystem.
+    static tl::expected<std::shared_ptr<DistributedStorageBackend>, ErrorCode>
+    OpenMetadataOffloadStorage(DistributedStorageConfig config,
+                               const std::string& tenant);
+    bool UsesMetadataOffloadStorage() const {
+        return metadata_offload_storage_ != nullptr;
+    }
+    std::optional<int64_t> GetObjectDataSize(
+        const std::string& key) const override;
+
     bool UsesObjectStorage() const {
         return storage_mode_ == DistributedStorageMode::kObjectStorage;
     }
@@ -89,8 +103,7 @@ class DistributedStorageBackend : public StorageBackendInterface {
     ObjectStorageIoResults BatchDeleteObjects(
         std::span<const std::string> logical_keys);
 
-    // Key-only storage backend operations cannot safely address DFS objects;
-    // callers must use BatchRead/BatchWrite with request-scoped descriptors.
+    // Shard and bucket reads always require a request-scoped descriptor.
     tl::expected<void, ErrorCode> BatchLoad(
         std::unordered_map<std::string, Slice>& batched_slices) override;
 
@@ -107,6 +120,29 @@ class DistributedStorageBackend : public StorageBackendInterface {
     static constexpr size_t kMaxOpenBucketsPerBatch = 64;
 
    private:
+    friend class Client;
+    friend class MetadataOffloadSessionCache;
+    // The client injects the metadata offload implementation so shared Store
+    // objects do not depend on device-memory or session implementations.
+    struct MetadataOffloadStorage {
+        virtual ~MetadataOffloadStorage() = default;
+        virtual tl::expected<size_t, ErrorCode> Query(
+            const std::string& key) const = 0;
+        virtual tl::expected<void, ErrorCode> Read(
+            const DfsReadRequest& request,
+            uint64_t* checksum = nullptr) const = 0;
+        virtual tl::expected<void, ErrorCode> Verify(
+            const std::string& key, size_t size, uint64_t checksum) const = 0;
+        virtual tl::expected<void, ErrorCode> Write(
+            const DfsWriteRequest& request) const = 0;
+        virtual tl::expected<void, ErrorCode> Remove(
+            const std::string& key) const = 0;
+    };
+    struct PosixMetadataOffloadStorage;
+    std::unique_ptr<MetadataOffloadStorage> metadata_offload_storage_;
+    tl::expected<size_t, ErrorCode> QueryMetadataOffloadSize(
+        const std::string& key) const;
+
     struct ShardFile {
         std::string path;
         int fd = -1;

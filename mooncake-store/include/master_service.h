@@ -1905,7 +1905,8 @@ class MasterService {
 
     // What ExistKey answers for an object: whether it has a replica to read,
     // granting it a read lease if it does and `grant_lease` is set.
-    bool ReadExistence(const ObjectMetadata& metadata, bool grant_lease) const;
+    tl::expected<bool, ErrorCode> ReadExistence(const ObjectMetadata& metadata,
+                                                bool grant_lease) const;
     // A client read of an object: its readable replicas, after the read's
     // effects on it (the read lease, the DFS LRU, hit metrics). What is left
     // for when no key is held goes to `follow_ups`.
@@ -2071,6 +2072,7 @@ class MasterService {
 
     bool use_disk_replica_{false};
     bool enable_dfs_{false};
+    bool dfs_metadata_offload_enabled_{false};
     bool use_kvcs_{false};
     std::unique_ptr<KvcsCapacityProvider> dfs_kvcs_capacity_provider_;
     std::chrono::seconds dfs_kvcs_capacity_check_interval_{5};

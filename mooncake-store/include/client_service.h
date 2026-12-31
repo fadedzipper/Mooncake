@@ -33,6 +33,8 @@ namespace mooncake {
 
 class PutOperation;
 class DistributedStorageBackend;
+enum class DfsWriteMode;
+struct MetadataOffloadSessionPin;
 
 std::optional<size_t> GetTransportRegistrationLimit(
     const std::string& protocol);
@@ -62,6 +64,17 @@ class QueryResult {
           lease_timeout(lease_timeout_param),
           object_checksum(object_checksum_param),
           resolved_tenant_id(std::move(resolved_tenant_id_param)) {}
+
+    // Local only. The size hint is used by existing buffer allocation paths,
+    // never serialized as a Master replica or cached as a read lease.
+    struct MetadataOffloadHint {
+        size_t object_size;
+        std::shared_ptr<MetadataOffloadSessionPin> pin;
+    };
+    std::optional<MetadataOffloadHint> metadata_offload;
+    static QueryResult ForMetadataOffload(
+        const std::string& tenant, size_t size,
+        std::shared_ptr<MetadataOffloadSessionPin> pin = {});
 
     bool IsLeaseExpired() const {
         return std::chrono::steady_clock::now() >= lease_timeout;
@@ -761,6 +774,11 @@ class Client {
     tl::expected<void, ErrorCode> NotifyOffloadSuccess(
         const std::vector<OffloadTaskItem>& tasks,
         const std::vector<StorageObjectMetadata>& metadatas);
+    bool UsesMetadataOffloadStorage() const;
+    const std::shared_ptr<DistributedStorageBackend>& GetDfsStorageBackend()
+        const {
+        return dfs_storage_backend_;
+    }
     void SetDfsStorageBackend(
         std::shared_ptr<DistributedStorageBackend> backend);
 
@@ -1113,7 +1131,22 @@ class Client {
                                             const WriteBufferStager& stager);
     void SubmitTransfers(std::vector<PutOperation>& ops, bool group_by_target);
     void WaitForTransfers(std::vector<PutOperation>& ops);
-    void SubmitDfsWrites(std::vector<PutOperation>& ops);
+    void SubmitDfsWrites(std::vector<PutOperation>& ops, bool offload_metadata,
+                         DfsWriteMode write_mode);
+    std::vector<tl::expected<void, ErrorCode>> BatchWrite(
+        const std::vector<ObjectKey>& keys,
+        std::vector<std::vector<Slice>>& slices, const ReplicateConfig& config,
+        const WriteBufferStager& stager, bool group_by_target,
+        DfsWriteMode write_mode);
+    tl::expected<void, ErrorCode> RepairMetadataOffloadFile(
+        const std::string& key);
+    tl::expected<QueryResult, ErrorCode> QueryMetadataOffload(
+        const std::string& key, const std::string& tenant_id,
+        ErrorCode master_error) const;
+    void ResolveMetadataOffloadHits(
+        std::span<const std::string> keys,
+        std::span<tl::expected<bool, ErrorCode>> results) const;
+    bool RequiresKeyedRemove() const;
     void FinalizeBatchPut(std::vector<PutOperation>& ops);
     void StartBatchUpsert(std::vector<PutOperation>& ops,
                           const ReplicateConfig& config);
@@ -1124,7 +1157,8 @@ class Client {
     std::vector<ErrorCode> WriteDfsReplicas(
         const std::vector<std::string>& keys,
         const std::vector<const std::vector<Slice>*>& slice_lists,
-        const std::vector<DistributedFSDescriptor>& descriptors);
+        const std::vector<DistributedFSDescriptor>& descriptors,
+        DfsWriteMode write_mode);
 
     ReplicateConfig AttachHostId(const ReplicateConfig& config) const;
     HcaAffinity MakeHcaAffinity() const;
