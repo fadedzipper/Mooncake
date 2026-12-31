@@ -847,6 +847,18 @@ void MasterService::InitDfsAllocatorFromEnvironment(
         DfsEnablementConfig::FromEnvironment().enabled || dfs_config.UsesKvcs();
     if (!enable_dfs_) return;
 
+    dfs_metadata_offload_enabled_ = dfs_config.metadata_offload_enabled;
+    if (dfs_metadata_offload_enabled_) {
+        // No filesystem mount or allocator is required on the Master.
+        if (dfs_config.UsesObjectStorage() || !root_fs_dir_.empty()) {
+            throw std::invalid_argument(
+                "DFS metadata offload conflicts with object storage or legacy "
+                "DISK");
+        }
+        LOG(INFO) << "DFS metadata offload enabled";
+        return;
+    }
+
     const bool recovery_enabled = enable_oplog_;
     if (!dfs_config.Validate()) {
         LOG(ERROR) << "Invalid distributed storage config: {"
@@ -2988,9 +3000,13 @@ auto MasterService::ExistKeyImpl(const std::string& key,
     return ReadExistence(accessor.Get(), grant_lease);
 }
 
-bool MasterService::ReadExistence(const ObjectMetadata& metadata,
-                                  bool grant_lease) const {
+tl::expected<bool, ErrorCode> MasterService::ReadExistence(
+    const ObjectMetadata& metadata, bool grant_lease) const {
     if (!HasReadableReplica(metadata)) {
+        // Only an absent key may fall back to a shared file. Hide the old
+        // file while Put/Upsert owns a reservation in the Master.
+        if (dfs_metadata_offload_enabled_)
+            return tl::unexpected(ErrorCode::REPLICA_IS_NOT_READY);
         return false;
     }
 
@@ -3822,7 +3838,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     const std::vector<StandbySegmentInfo>& segments, size_t chunk_object_count,
     std::optional<ReplicaID> expected_max_replica_id,
     const WeightMetadataSnapshot* legacy_weight_metadata) {
-    if (enable_dfs_ && !use_kvcs_) {
+    if (dfs_allocator_) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: DFS allocator state "
                       "restoration is not supported";
         return tl::make_unexpected(ErrorCode::DFS_SERVICE_UNAVAILABLE);
@@ -5234,10 +5250,12 @@ auto MasterService::PrepareWriteStart(
                    << ", key_size=" << key.size() << ", error=invalid_params";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    if (config.dfs_replica_num > 1) {
+    if (config.dfs_replica_num > (dfs_metadata_offload_enabled_ ? 0u : 1u)) {
         LOG(ERROR) << "key=" << key
                    << ", dfs_replica_num=" << config.dfs_replica_num
-                   << ", error=dfs_replica_num_must_be_0_or_1";
+                   << ", dfs_metadata_offload_enabled="
+                   << dfs_metadata_offload_enabled_
+                   << ", error=invalid_dfs_replica_count";
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     if (config.dfs_replica_num > 0 && !tenant_id.IsDefault()) {
@@ -8212,15 +8230,15 @@ tl::expected<std::string, ErrorCode> MasterService::GetFsdir() const {
 
 tl::expected<GetStorageConfigResponse, ErrorCode>
 MasterService::GetStorageConfig() const {
-    if (root_fs_dir_.empty() || cluster_id_.empty()) {
-        LOG(INFO)
-            << "Storage root directory or cluster ID is not set. persisting "
-               "data is disabled.";
-        return GetStorageConfigResponse("", enable_disk_eviction_,
-                                        quota_bytes_);
-    }
-    std::string fsdir = root_fs_dir_ + "/" + cluster_id_;
-    return GetStorageConfigResponse(fsdir, enable_disk_eviction_, quota_bytes_);
+    auto fsdir = GetFsdir();
+    if (!fsdir) return tl::unexpected(fsdir.error());
+    GetStorageConfigResponse response(*fsdir, enable_disk_eviction_,
+                                      quota_bytes_);
+    response.dfs_mode = !enable_dfs_ ? DfsManagementMode::DISABLED
+                        : dfs_metadata_offload_enabled_
+                            ? DfsManagementMode::METADATA_OFFLOAD
+                            : DfsManagementMode::MASTER_MANAGED;
+    return response;
 }
 
 auto MasterService::MountLocalDiskSegment(const UUID& client_id,

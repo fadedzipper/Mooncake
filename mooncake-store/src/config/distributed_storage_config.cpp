@@ -61,6 +61,11 @@ const char* ToString(DfsAllocatorType type) {
 }
 
 bool DistributedStorageConfig::Validate() const {
+    if (metadata_offload_enabled) {
+        // File-per-key publication currently requires POSIX link/rename.
+        return fs_adapter_type == "posix" &&
+               std::filesystem::path(fsdir).is_absolute();
+    }
     if (UsesKvcs()) {
         if (!single_tenant) {
             LOG(ERROR) << "DistributedStorageConfig: KVCS currently requires "
@@ -138,6 +143,7 @@ bool DistributedStorageConfig::Validate() const {
 }
 
 bool DistributedStorageConfig::ValidateForAllocator() const {
+    if (metadata_offload_enabled) return false;
     if (!Validate()) return false;
     if (UsesObjectStorage()) {
         LOG(ERROR) << "DistributedStorageConfig: DFS allocator requires a "
@@ -151,6 +157,9 @@ bool DistributedStorageConfig::ValidateForAllocator() const {
 DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
     DistributedStorageConfig config;
     using Variables = DistributedStorageEnvironmentVariables;
+    config.metadata_offload_enabled =
+        Environ::ReadOr(Variables::MOONCAKE_DFS_METADATA_OFFLOAD_ENABLED,
+                        config.metadata_offload_enabled);
 
     const auto legacy_root_dir =
         Environ::ReadOr(Variables::MOONCAKE_DISTRIBUTED_ROOT_DIR, config.fsdir);
@@ -207,6 +216,7 @@ DistributedStorageConfig DistributedStorageConfig::FromEnvironment() {
 std::string DistributedStorageConfig::FormatStr() const {
     std::ostringstream oss;
     oss << "fsdir=" << fsdir << ", fs_adapter_type=" << fs_adapter_type
+        << ", metadata_offload_enabled=" << metadata_offload_enabled
         << ", allocator_type=" << allocator_type
         << ", enable_health_check=" << enable_health_check
         << ", shard_count=" << shard_count

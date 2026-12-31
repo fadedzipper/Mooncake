@@ -1034,7 +1034,8 @@ is required.
 
 | Variable | Scope | Default | Description |
 |----------|-------|---------|-------------|
-| `MOONCAKE_ENABLE_DFS` | Master | `false` | Enable master-side DFS allocation. `MOONCAKE_DFS_ENABLED` is accepted as a compatibility fallback. |
+| `MOONCAKE_ENABLE_DFS` | Master | `false` | Enable DFS. `MOONCAKE_DFS_ENABLED` is accepted as a compatibility fallback. |
+| `MOONCAKE_DFS_METADATA_OFFLOAD_ENABLED` | Master | `false` | Set to `true` to offload DFS metadata to the shared POSIX filesystem. By default the master manages DFS replicas. |
 | `MOONCAKE_DFS_ROOT_DIR` | Master and clients | `/mnt/3fs/mooncake` | Absolute shared shard root; use the same path string in every process. Falls back to `MOONCAKE_DISTRIBUTED_ROOT_DIR`. |
 | `MOONCAKE_DFS_FS_ADAPTER` | Master and clients | `hf3fs` | Filesystem adapter: `hf3fs` or `posix`. Falls back to `MOONCAKE_DISTRIBUTED_FS_TYPE`. |
 | `MOONCAKE_DFS_SHARD_COUNT` | Master and clients | `64` | Initial shard count. The master also discovers existing contiguous shard files at startup; running clients open added shards on demand. |
@@ -1166,6 +1167,54 @@ reads for that descriptor.
 The older `--root_fs_dir` and `--global_file_segment_size` flags configure the
 legacy `DISK` path described above and are not used by descriptor-based DFS
 replicas.
+
+### DFS metadata offload
+
+DFS metadata offload is disabled by default. To use the experimental
+file-per-key layout, enable both settings on the master before startup.
+
+```bash
+# Master
+export MOONCAKE_ENABLE_DFS=1
+export MOONCAKE_DFS_METADATA_OFFLOAD_ENABLED=true
+```
+
+The master advertises this mode through `GetStorageConfig`. It tracks DRAM
+replicas and their leases, skips DFS allocation, and keeps no DFS key index.
+All clients must run a version that understands this mode. Restart clients
+when switching modes. Existing shard and bucket data is not migrated.
+
+```bash
+# Every client, pointing at the same existing shared directory
+export MOONCAKE_DFS_FS_ADAPTER=posix
+export MOONCAKE_DFS_ROOT_DIR=/mnt/dfs/mooncake
+```
+
+The client opens the backend during setup. No SSD offload service is needed.
+Use a filesystem with cross-client visibility and atomic hard links and
+renames. Configure quotas and cleanup externally. Keep this mode separate
+from legacy `--root_fs_dir`, KVCS and local SSD offload.
+
+Use the same `ReplicateConfig` as for descriptor-based DFS. Set
+`dfs_replica_num = 1` and `nof_replica_num = 0`. Set `replica_num = 1` to
+also store a DRAM replica or `replica_num = 0` for file-only writes. Keep
+file-only keys separate from keys with DRAM replicas. A file-only write
+bypasses the master and cannot invalidate a pre-existing DRAM replica.
+Serialize conflicting writes and deletes for the same key at the caller.
+
+A successful write publishes a complete file. The filesystem publication
+and master commit are separate operations. A failed or timed-out commit may
+leave the file visible. Reads fall back to the file on a master miss.
+Use keyed removal for these files. Bulk removal by regex or `RemoveAll` is
+unsupported.
+
+For layerwise reads, set `MOONCAKE_DFS_SESSION_CACHE_SIZE` to the host memory
+budget in bytes per client. The default of zero disables file-backed read
+sessions. Session Start pins a verified full-object snapshot. Session End
+or idle expiry releases the pin. The default idle timeout is 60000 ms
+(`MOONCAKE_DFS_SESSION_TTL_MS`) and the default reader count is 4
+(`MOONCAKE_DFS_SESSION_READ_THREADS`). Ordinary partial reads validate file
+identity and bounds. Only full reads verify the payload CRC.
 
 ### NoF (NVMe-oF SSD Pool)
 

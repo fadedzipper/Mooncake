@@ -44,6 +44,7 @@ class ScopedEnvVar {
 };
 
 struct DistributedStorageEnvironment {
+    ScopedEnvVar metadata_offload{"MOONCAKE_DFS_METADATA_OFFLOAD_ENABLED"};
     ScopedEnvVar root_dir{"MOONCAKE_DFS_ROOT_DIR"};
     ScopedEnvVar legacy_root_dir{"MOONCAKE_DISTRIBUTED_ROOT_DIR"};
     ScopedEnvVar fs_adapter{"MOONCAKE_DFS_FS_ADAPTER"};
@@ -106,8 +107,23 @@ TEST_F(DistributedStorageConfigTest, UsesDefaultsWhenEnvironmentIsUnset) {
     const auto config = DistributedStorageConfig::FromEnvironment();
 
     ExpectDefaultConfig(config);
+    EXPECT_FALSE(config.metadata_offload_enabled);
     EXPECT_TRUE(config.Validate());
     EXPECT_TRUE(config.ValidateForAllocator());
+}
+
+TEST_F(DistributedStorageConfigTest, MetadataOffloadRequiresExplicitOptIn) {
+    env.fs_adapter.Set("posix");
+    env.metadata_offload.Set("true");
+    const auto offloaded = DistributedStorageConfig::FromEnvironment();
+    EXPECT_TRUE(offloaded.metadata_offload_enabled);
+    EXPECT_TRUE(offloaded.Validate());
+    EXPECT_FALSE(offloaded.ValidateForAllocator());
+
+    env.metadata_offload.Set("false");
+    const auto managed = DistributedStorageConfig::FromEnvironment();
+    EXPECT_FALSE(managed.metadata_offload_enabled);
+    EXPECT_TRUE(managed.ValidateForAllocator());
 }
 
 TEST_F(DistributedStorageConfigTest, ReadsValidEnvironmentValues) {

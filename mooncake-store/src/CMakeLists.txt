@@ -111,6 +111,8 @@ set(MOONCAKE_STORE_CLIENT_SOURCES
     client_metric.cpp
     master_client.cpp
     storage_backend.cpp
+    storage/distributed/metadata_offload_storage.cpp
+    storage/distributed/metadata_offload_session_cache.cpp
     storage/distributed/kvcs/kvcs_object_storage_adapter.cpp
     nvme_kv/backend.cpp
     nvme_kv/connector.cpp
@@ -638,6 +640,7 @@ target_link_libraries(
           JsonCpp::JsonCpp
           yaml-cpp
           Mooncake::xxhash
+          OpenSSL::Crypto
           mooncake_common
           $<$<PLATFORM_ID:Linux>:numa>
           asio_shared

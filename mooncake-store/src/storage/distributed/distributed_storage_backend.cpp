@@ -14,6 +14,23 @@ namespace mooncake {
 
 namespace {
 
+// Keep one result per input even if a single file operation fails.
+template <typename Requests, typename Operation>
+ObjectStorageIoResults RunMetadataOffloadBatch(const Requests& requests,
+                                               Operation op) {
+    ObjectStorageIoResults results;
+    results.reserve(requests.size());
+    for (const auto& request : requests) {
+        try {
+            results.emplace_back(op(request));
+        } catch (const std::exception& e) {
+            LOG(ERROR) << "DFS metadata offload operation failed: " << e.what();
+            results.emplace_back(tl::unexpected(ErrorCode::INTERNAL_ERROR));
+        }
+    }
+    return results;
+}
+
 std::optional<int> ParseShardFileName(std::string_view name) {
     constexpr std::string_view prefix = "dfs_shard_";
     constexpr std::string_view suffix = ".data";
@@ -647,6 +664,10 @@ void DistributedStorageBackend::SubmitBatchIo(
 std::vector<tl::expected<void, ErrorCode>>
 DistributedStorageBackend::BatchWrite(
     const std::vector<DfsWriteRequest>& requests) {
+    if (UsesMetadataOffloadStorage())
+        return RunMetadataOffloadBatch(requests, [this](const auto& request) {
+            return metadata_offload_storage_->Write(request);
+        });
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
 
     if (!initialized_) {
@@ -773,6 +794,10 @@ DistributedStorageBackend::BatchWrite(
 
 std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
     const std::vector<DfsReadRequest>& requests) {
+    if (UsesMetadataOffloadStorage())
+        return RunMetadataOffloadBatch(requests, [this](const auto& request) {
+            return metadata_offload_storage_->Read(request);
+        });
     std::vector<tl::expected<void, ErrorCode>> results(requests.size());
 
     if (!initialized_) {
@@ -982,6 +1007,10 @@ std::vector<tl::expected<void, ErrorCode>> DistributedStorageBackend::BatchRead(
 
 ObjectStorageIoResults DistributedStorageBackend::BatchDeleteObjects(
     std::span<const std::string> logical_keys) {
+    if (UsesMetadataOffloadStorage())
+        return RunMetadataOffloadBatch(logical_keys, [this](const auto& key) {
+            return metadata_offload_storage_->Remove(key);
+        });
     if (!initialized_ || !UsesObjectStorage() || !object_storage_adapter_) {
         return ObjectStorageIoResults(
             logical_keys.size(),
@@ -1022,8 +1051,29 @@ tl::expected<void, ErrorCode> DistributedStorageBackend::BatchLoad(
     return {};
 }
 
+tl::expected<size_t, ErrorCode>
+DistributedStorageBackend::QueryMetadataOffloadSize(
+    const std::string& key) const {
+    if (!UsesMetadataOffloadStorage())
+        return tl::unexpected(ErrorCode::NOT_SUPPORTED);
+    return metadata_offload_storage_->Query(key);
+}
+
+std::optional<int64_t> DistributedStorageBackend::GetObjectDataSize(
+    const std::string& key) const {
+    auto size = QueryMetadataOffloadSize(key);
+    if (!size) return std::nullopt;
+    return static_cast<int64_t>(*size);
+}
+
 tl::expected<bool, ErrorCode> DistributedStorageBackend::IsExist(
     const std::string& key) {
+    if (UsesMetadataOffloadStorage()) {
+        auto size = QueryMetadataOffloadSize(key);
+        if (size) return true;
+        if (size.error() == ErrorCode::OBJECT_NOT_FOUND) return false;
+        return tl::unexpected(size.error());
+    }
     if (!UsesObjectStorage()) {
         return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
     }

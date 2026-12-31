@@ -44,6 +44,19 @@ tl::expected<void, ErrorCode> PosixFsAdapter::Init(
 
 tl::expected<void, ErrorCode> PosixFsAdapter::Shutdown() { return {}; }
 
+tl::expected<void, ErrorCode> PosixFsAdapter::PublishFile(
+    const std::string& temporary, const std::string& path,
+    DfsWriteMode write_mode) {
+    if (write_mode == DfsWriteMode::kCreateOrReplace) {
+        if (::rename(temporary.c_str(), path.c_str()) == 0) return {};
+    } else {
+        if (::link(temporary.c_str(), path.c_str()) == 0) return {};
+        if (errno == EEXIST)
+            return tl::unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
+    }
+    return tl::unexpected(ErrorCode::FILE_WRITE_FAIL);
+}
+
 tl::expected<void, ErrorCode> PosixFsAdapter::DeleteFile(
     const std::string& path) {
     if (::unlink(path.c_str()) != 0) {

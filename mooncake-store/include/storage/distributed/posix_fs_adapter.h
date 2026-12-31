@@ -7,6 +7,9 @@ namespace mooncake {
 class PosixFsAdapter : public FileSystemAdapter {
    public:
     tl::expected<void, ErrorCode> DeleteFile(const std::string& path) override;
+    tl::expected<void, ErrorCode> PublishFile(const std::string& temporary,
+                                              const std::string& path,
+                                              DfsWriteMode write_mode) override;
 
     tl::expected<bool, ErrorCode> FileExists(const std::string& path) override;
 

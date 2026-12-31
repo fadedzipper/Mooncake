@@ -5816,6 +5816,9 @@ CreateStorageBackend(const FileStorageConfig& config) {
         case StorageBackendType::kDistributed: {
             auto distributed_config =
                 DistributedStorageConfig::FromEnvironment();
+            // FileStorage installs descriptor and object backends. Client opens
+            // metadata offload storage directly when selected by the Master.
+            distributed_config.metadata_offload_enabled = false;
             if (!distributed_config.Validate()) {
                 throw std::invalid_argument(
                     "Invalid DistributedStorage configuration");
